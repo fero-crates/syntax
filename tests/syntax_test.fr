@@ -692,6 +692,7 @@ rules = [
 
 struct ChunkedDoc {
     lines: Vec<Vec<String>>,
+    chunks_emitted: std::cell::Cell<usize>,
 }
 
 impl syntax::LineSource for ChunkedDoc {
@@ -699,16 +700,13 @@ impl syntax::LineSource for ChunkedDoc {
         self.lines.len()
     }
 
-    fn read_line<'a>(&'a self, line: usize, scratch: &'a mut String) -> &'a str {
-        let parts = &self.lines[line];
-        if parts.len() == 1 {
-            return parts[0].as_str();
+    fn line_chunks<'a>(&'a self, line: usize, emit: &mut dyn FnMut(&'a str) -> bool) {
+        for p in self.lines[line].iter() {
+            self.chunks_emitted.set(self.chunks_emitted.get() + 1);
+            if !emit(p.as_str()) {
+                break;
+            }
         }
-        scratch.clear();
-        for p in parts.iter() {
-            scratch.push_str(p.as_str());
-        }
-        scratch.as_str()
     }
 }
 
@@ -721,11 +719,16 @@ fn custom_line_source_supports_chunked_buffers_and_line_endings() {
     let mut doc_src = ChunkedDoc {
         lines: vec![
             vec!["fn demo(x: usize) -> usize {\r\n".to_string()],
-            // Simulate a line spanning two rope chunks!
-            vec!["    let s = \"hello ".to_string(), "world\";\n".to_string()],
+            // Simulate a line spanning two rope chunks (plus an empty chunk).
+            vec![
+                "".to_string(),
+                "    let s = \"hello ".to_string(),
+                "world\";\n".to_string(),
+            ],
             vec!["    x + (1 + 2)\n".to_string()],
             vec!["}".to_string()],
         ],
+        chunks_emitted: std::cell::Cell::new(0),
     };
 
     let mut dh = hl.highlight_document(&doc_src);
@@ -747,4 +750,21 @@ fn custom_line_source_supports_chunked_buffers_and_line_endings() {
     let changed = dh.update_line(&hl, &doc_src, 1);
     assert_eq!(changed, 3);
     assert_eq!(dh.kind_at(2, 4), HighlightKind::Comment);
+
+    // Early stop on huge minified line: 100 chunks of 16 bytes with max_line_len = 32
+    // should stop after just 2 chunks instead of visiting all 100!
+    let mut big_chunks = Vec::with_capacity(100);
+    big_chunks.push("let x = 12345678".to_string());
+    for _ in 1..100 {
+        big_chunks.push("+123456789012345".to_string());
+    }
+    let huge_src = ChunkedDoc {
+        lines: vec![big_chunks],
+        chunks_emitted: std::cell::Cell::new(0),
+    };
+    let capped_hl = hl.with_max_line_len(32);
+    let huge_doc = capped_hl.highlight_document(&huge_src);
+    assert_eq!(huge_doc.len(), 1);
+    assert_eq!(huge_doc.kind_at(0, 0), HighlightKind::Keyword);
+    assert_eq!(huge_src.chunks_emitted.get(), 2);
 }

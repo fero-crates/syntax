@@ -13,23 +13,28 @@ use crate::{
 };
 
 /// Abstraction over any line-addressable text buffer (such as `&[&str]`,
-/// `Vec<String>`, or a B-tree `Rope`) for zero-allocation document
-/// highlighting, bracket matching, and symbol outline extraction.
+/// `Vec<String>`, a gap buffer, or a B-tree `Rope`) for zero-allocation
+/// document highlighting, bracket matching, and symbol outline extraction.
 ///
-/// Rope-backed buffers can return a direct `&str` slice whenever a line resides
-/// within a single chunk (zero-copy, zero-allocation), and reuse `scratch`
-/// without heap allocation only for lines that straddle a chunk boundary.
+/// Implementors simply feed the contiguous UTF-8 segments of a line to `emit`
+/// without managing any scratch buffer. When a line consists of a single
+/// segment (the common case for slices and line-aligned ropes), `syntax`
+/// borrows it directly with zero copying and zero allocation; only lines that
+/// span multiple segments are stitched internally into a reusable buffer.
+///
+/// Returning `false` from `emit` requests an early stop (for example when a
+/// minified line exceeds [`Highlighter::max_line_len`]), allowing implementors
+/// to skip iterating the remaining chunks.
 pub trait LineSource {
     /// Returns the total number of lines in the document.
     fn line_count(&self) -> usize;
 
-    /// Returns the text of 0-based `line`.
+    /// Feeds each contiguous UTF-8 chunk of 0-based `line` to `emit` in order.
     ///
-    /// Implementations may borrow directly from `self` or assemble the line
-    /// into `scratch` (clearing it first) and return `scratch.as_str()`.
+    /// Implementors should stop iterating as soon as `emit` returns `false`.
     /// Trailing `\r\n` or `\n` line endings are tolerated and stripped
     /// automatically when highlighting.
-    fn read_line<'a>(&'a self, line: usize, scratch: &'a mut String) -> &'a str;
+    fn line_chunks<'a>(&'a self, line: usize, emit: &mut dyn FnMut(&'a str) -> bool);
 }
 
 impl LineSource for [&str] {
@@ -37,8 +42,8 @@ impl LineSource for [&str] {
         self.len()
     }
 
-    fn read_line<'a>(&'a self, line: usize, _scratch: &'a mut String) -> &'a str {
-        self[line]
+    fn line_chunks<'a>(&'a self, line: usize, emit: &mut dyn FnMut(&'a str) -> bool) {
+        let _ = emit(self[line]);
     }
 }
 
@@ -47,8 +52,8 @@ impl LineSource for Vec<&str> {
         self.len()
     }
 
-    fn read_line<'a>(&'a self, line: usize, _scratch: &'a mut String) -> &'a str {
-        self[line]
+    fn line_chunks<'a>(&'a self, line: usize, emit: &mut dyn FnMut(&'a str) -> bool) {
+        let _ = emit(self[line]);
     }
 }
 
@@ -57,8 +62,8 @@ impl LineSource for [String] {
         self.len()
     }
 
-    fn read_line<'a>(&'a self, line: usize, _scratch: &'a mut String) -> &'a str {
-        self[line].as_str()
+    fn line_chunks<'a>(&'a self, line: usize, emit: &mut dyn FnMut(&'a str) -> bool) {
+        let _ = emit(self[line].as_str());
     }
 }
 
@@ -67,8 +72,8 @@ impl LineSource for Vec<String> {
         self.len()
     }
 
-    fn read_line<'a>(&'a self, line: usize, _scratch: &'a mut String) -> &'a str {
-        self[line].as_str()
+    fn line_chunks<'a>(&'a self, line: usize, emit: &mut dyn FnMut(&'a str) -> bool) {
+        let _ = emit(self[line].as_str());
     }
 }
 
@@ -77,8 +82,8 @@ impl<T: LineSource + ?Sized> LineSource for &T {
         (**self).line_count()
     }
 
-    fn read_line<'a>(&'a self, line: usize, scratch: &'a mut String) -> &'a str {
-        (**self).read_line(line, scratch)
+    fn line_chunks<'a>(&'a self, line: usize, emit: &mut dyn FnMut(&'a str) -> bool) {
+        (**self).line_chunks(line, emit);
     }
 }
 
@@ -86,6 +91,63 @@ impl<T: LineSource + ?Sized> LineSource for &T {
 fn strip_line_ending(s: &str) -> &str {
     let s = s.strip_suffix('\n').unwrap_or(s);
     s.strip_suffix('\r').unwrap_or(s)
+}
+
+/// Reads `line` from `lines` with zero copying when it lives in a single chunk,
+/// stitching multi-chunk lines into `scratch` only when necessary.
+///
+/// When `max_bytes` is `Some(cap)`, iteration stops early once at least `cap`
+/// bytes have been collected (never copying huge minified tails into
+/// `scratch`).
+fn read_line_source<'a, L: LineSource + ?Sized>(
+    lines: &'a L,
+    line: usize,
+    scratch: &'a mut String,
+    max_bytes: Option<usize>,
+) -> &'a str {
+    let mut first: Option<&'a str> = None;
+    let mut stitched = false;
+    let mut truncated = false;
+    lines.line_chunks(line, &mut |chunk: &'a str| -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        let collected = if !stitched {
+            match first {
+                None => {
+                    first = Some(chunk);
+                    chunk.len()
+                }
+                Some(prev) => {
+                    scratch.clear();
+                    scratch.push_str(prev);
+                    scratch.push_str(chunk);
+                    stitched = true;
+                    scratch.len()
+                }
+            }
+        } else {
+            scratch.push_str(chunk);
+            scratch.len()
+        };
+        if let Some(cap) = max_bytes {
+            if collected >= cap {
+                truncated = true;
+                return false;
+            }
+        }
+        true
+    });
+    let raw = if stitched {
+        scratch.as_str()
+    } else {
+        first.unwrap_or("")
+    };
+    if truncated {
+        raw
+    } else {
+        strip_line_ending(raw)
+    }
 }
 
 /// Default maximum line length (in bytes) actively tokenized before the tail
@@ -514,9 +576,10 @@ impl<'a> Highlighter<'a> {
         let mut state = LineState::root();
         let mut symbols = Vec::new();
         let mut scratch = String::new();
+        let cap = Some(self.max_line_len);
         let n = lines.line_count();
         for line_idx in 0..n {
-            let line = strip_line_ending(lines.read_line(line_idx, &mut scratch));
+            let line = read_line_source(lines, line_idx, &mut scratch, cap);
             let (_, next) = self.highlight_line_with_symbols(&state, line, line_idx, &mut symbols);
             state = next;
         }
@@ -1067,8 +1130,9 @@ impl DocumentHighlight {
         let mut end_states = Vec::with_capacity(count);
         let mut state = LineState::root();
         let mut scratch = String::new();
+        let cap = Some(highlighter.max_line_len);
         for i in 0..count {
-            let line = strip_line_ending(lines.read_line(i, &mut scratch));
+            let line = read_line_source(lines, i, &mut scratch, cap);
             let (toks, next) = highlighter.highlight_line(&state, line);
             tokens.push(toks);
             end_states.push(next.clone());
@@ -1143,10 +1207,11 @@ impl DocumentHighlight {
         }
         let mut state = self.start_state(edited_line);
         let mut scratch = String::new();
+        let cap = Some(highlighter.max_line_len);
         let mut i = edited_line;
         let mut updated = 0usize;
         while i < count {
-            let line = strip_line_ending(lines.read_line(i, &mut scratch));
+            let line = read_line_source(lines, i, &mut scratch, cap);
             let (toks, next) = highlighter.highlight_line(&state, line);
             let unchanged = self.end_states[i] == next;
             self.tokens[i] = toks;
@@ -1216,10 +1281,11 @@ impl DocumentHighlight {
 
         let mut state = self.start_state(start);
         let mut scratch = String::new();
+        let cap = Some(highlighter.max_line_len);
         let mut i = start;
         let mut updated = 0usize;
         while i < count {
-            let line = strip_line_ending(lines.read_line(i, &mut scratch));
+            let line = read_line_source(lines, i, &mut scratch, cap);
             let (toks, next) = highlighter.highlight_line(&state, line);
             let unchanged = i >= new_end && self.end_states[i] == next;
             self.tokens[i] = toks;
@@ -1256,10 +1322,11 @@ impl DocumentHighlight {
 
         let mut state = self.start_state(start);
         let mut scratch = String::new();
+        let cap = Some(highlighter.max_line_len);
         let mut i = start;
         let mut updated = 0usize;
         while i < count {
-            let line = strip_line_ending(lines.read_line(i, &mut scratch));
+            let line = read_line_source(lines, i, &mut scratch, cap);
             let (toks, next) = highlighter.highlight_line(&state, line);
             let unchanged = i < old_len && i > start && self.end_states[i] == next;
             self.tokens[i] = toks;
@@ -1349,7 +1416,7 @@ pub fn match_bracket<L: LineSource + ?Sized>(
         return None;
     }
     let mut scratch = String::new();
-    let start_line_str = strip_line_ending(lines.read_line(line, &mut scratch));
+    let start_line_str = read_line_source(lines, line, &mut scratch, None);
     if byte_in_line >= start_line_str.len() {
         return None;
     }
@@ -1364,7 +1431,7 @@ pub fn match_bracket<L: LineSource + ?Sized>(
         let mut l = line;
         let mut col = byte_in_line + 1;
         while l < count {
-            let line_str = strip_line_ending(lines.read_line(l, &mut scratch));
+            let line_str = read_line_source(lines, l, &mut scratch, None);
             let bytes = line_str.as_bytes();
             while col < bytes.len() {
                 let cur = bytes[col];
@@ -1392,7 +1459,7 @@ pub fn match_bracket<L: LineSource + ?Sized>(
         let mut l = line;
         let mut col = byte_in_line;
         loop {
-            let line_str = strip_line_ending(lines.read_line(l, &mut scratch));
+            let line_str = read_line_source(lines, l, &mut scratch, None);
             let bytes = line_str.as_bytes();
             while col > 0 {
                 col -= 1;
@@ -1412,7 +1479,7 @@ pub fn match_bracket<L: LineSource + ?Sized>(
                 break;
             }
             l -= 1;
-            let prev = strip_line_ending(lines.read_line(l, &mut scratch));
+            let prev = read_line_source(lines, l, &mut scratch, None);
             col = prev.len();
         }
         return None;
@@ -1438,14 +1505,14 @@ pub fn brackets_around<L: LineSource + ?Sized>(
     }
     let mut scratch = String::new();
     let mut l = line;
-    let first_len = strip_line_ending(lines.read_line(line, &mut scratch)).len();
+    let first_len = read_line_source(lines, line, &mut scratch, None).len();
     let mut col = byte_in_line.min(first_len);
     let mut close_stack: Vec<u8> = Vec::new();
 
     loop {
         let mut found_open: Option<usize> = None;
         {
-            let line_str = strip_line_ending(lines.read_line(l, &mut scratch));
+            let line_str = read_line_source(lines, l, &mut scratch, None);
             let bytes = line_str.as_bytes();
             while col > 0 {
                 col -= 1;
@@ -1498,7 +1565,7 @@ pub fn brackets_around<L: LineSource + ?Sized>(
             break;
         }
         l -= 1;
-        col = strip_line_ending(lines.read_line(l, &mut scratch)).len();
+        col = read_line_source(lines, l, &mut scratch, None).len();
     }
 
     None

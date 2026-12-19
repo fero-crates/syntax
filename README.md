@@ -20,7 +20,7 @@ Add `syntax` to your `fero.toml`:
 
 ```toml
 [dependencies]
-syntax = "0.1"
+syntax = "0.2"
 ```
 
 ### Highlighting & Language Injection
