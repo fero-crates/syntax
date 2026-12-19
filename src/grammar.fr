@@ -1,0 +1,1297 @@
+//! Grammar specifications, TOML parsing/validation, and lazy regex compilation.
+
+use std::{
+    collections::HashMap,
+    fmt, fs,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+
+use regex::Regex;
+use toml::{Table, Value};
+
+use crate::{
+    error::SyntaxError,
+    kind::{HighlightKind, Symbol, SymbolKind},
+};
+
+/// Static specification of a capture-group highlight override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureScopeSpec {
+    /// Capture group index (`0` is the whole match, `1..` are numbered groups).
+    pub group: usize,
+    /// Semantic highlight kind applied to this capture group.
+    pub kind: HighlightKind,
+}
+
+/// Static specification of a symbol extracted by a grammar rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymbolSpec {
+    /// Capture group index containing the symbol name (`0` for the full match).
+    pub capture: usize,
+    /// Kind of symbol extracted.
+    pub kind: SymbolKind,
+}
+
+/// State-stack transition performed when a grammar rule matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionSpec {
+    /// Stay in the current context.
+    None,
+    /// Push the named context onto the state stack.
+    Push(&'static str),
+    /// Replace the current context with the named context.
+    Set(&'static str),
+    /// Pop `n` contexts from the state stack (never pops below the root frame).
+    Pop(usize),
+}
+
+/// Language injection specification on a grammar rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedSpec {
+    /// No language injection.
+    None,
+    /// Inject a fixed language by id, alias, or extension.
+    Static {
+        language: &'static str,
+        end_pattern: &'static str,
+        end_scope: HighlightKind,
+    },
+    /// Inject a language whose name is captured by `capture_group`.
+    Dynamic {
+        capture_group: usize,
+        end_pattern: &'static str,
+        end_scope: HighlightKind,
+    },
+}
+
+/// Static specification of a single highlighting rule inside a context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleSpec {
+    /// Linear-time regular expression pattern.
+    pub pattern: &'static str,
+    /// Optional highlight kind applied to the entire match.
+    pub scope: Option<HighlightKind>,
+    /// Per-capture-group highlight kind overrides.
+    pub captures: &'static [CaptureScopeSpec],
+    /// Context stack transition.
+    pub action: ActionSpec,
+    /// Optional dynamic closing delimiter template (e.g., `"\"\\1"`).
+    pub capture_end: Option<&'static str>,
+    /// Optional embedded-language injection.
+    pub embed: EmbedSpec,
+    /// Optional symbol outline extraction rule.
+    pub symbol: Option<SymbolSpec>,
+}
+
+/// Empty static capture slice for `const`/`static` [`RuleSpec`] definitions.
+pub static EMPTY_CAPTURES: [CaptureScopeSpec; 0] = [];
+/// Empty static rule slice for `const`/`static` [`ContextSpec`] definitions.
+pub static EMPTY_RULES: [RuleSpec; 0] = [];
+/// Empty static string slice for `const`/`static` [`GrammarSpec`] definitions.
+pub static EMPTY_STRS: [&str; 0] = [];
+/// Empty static bracket-pair slice for `const`/`static` [`GrammarSpec`]
+/// definitions.
+pub static EMPTY_BRACKETS: [(&str, &str); 0] = [];
+
+impl RuleSpec {
+    /// Convenience constructor for a simple scope-only rule.
+    pub const fn simple(pattern: &'static str, scope: HighlightKind) -> RuleSpec {
+        RuleSpec {
+            pattern,
+            scope: Some(scope),
+            captures: &EMPTY_CAPTURES,
+            action: ActionSpec::None,
+            capture_end: None,
+            embed: EmbedSpec::None,
+            symbol: None,
+        }
+    }
+
+    /// Convenience constructor for a rule that pushes `target` context.
+    pub const fn push(
+        pattern: &'static str,
+        scope: HighlightKind,
+        target: &'static str,
+    ) -> RuleSpec {
+        RuleSpec {
+            pattern,
+            scope: Some(scope),
+            captures: &EMPTY_CAPTURES,
+            action: ActionSpec::Push(target),
+            capture_end: None,
+            embed: EmbedSpec::None,
+            symbol: None,
+        }
+    }
+
+    /// Convenience constructor for a rule that pops 1 context.
+    pub const fn pop(pattern: &'static str, scope: HighlightKind) -> RuleSpec {
+        RuleSpec {
+            pattern,
+            scope: Some(scope),
+            captures: &EMPTY_CAPTURES,
+            action: ActionSpec::Pop(1),
+            capture_end: None,
+            embed: EmbedSpec::None,
+            symbol: None,
+        }
+    }
+
+    /// Convenience constructor for a rule with per-capture-group scopes.
+    pub const fn captures(
+        pattern: &'static str,
+        captures: &'static [CaptureScopeSpec],
+    ) -> RuleSpec {
+        RuleSpec {
+            pattern,
+            scope: None,
+            captures,
+            action: ActionSpec::None,
+            capture_end: None,
+            embed: EmbedSpec::None,
+            symbol: None,
+        }
+    }
+
+    /// Convenience constructor for a rule with captures and a symbol
+    /// definition.
+    pub const fn symbol_rule(
+        pattern: &'static str,
+        captures: &'static [CaptureScopeSpec],
+        symbol_capture: usize,
+        symbol_kind: SymbolKind,
+    ) -> RuleSpec {
+        RuleSpec {
+            pattern,
+            scope: None,
+            captures,
+            action: ActionSpec::None,
+            capture_end: None,
+            embed: EmbedSpec::None,
+            symbol: Some(SymbolSpec {
+                capture: symbol_capture,
+                kind: symbol_kind,
+            }),
+        }
+    }
+}
+
+/// Static specification of a grammar context (state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextSpec {
+    /// Context name (`"main"` is the entry context).
+    pub name: &'static str,
+    /// Default highlight kind for unmatched spans inside this context.
+    pub default_scope: HighlightKind,
+    /// Ordered matching rules evaluated in this context.
+    pub rules: &'static [RuleSpec],
+}
+
+/// Static specification of a language grammar.
+///
+/// Built-in grammars and `#[derive(Syntax)]` types construct a `&'static
+/// GrammarSpec` with zero runtime TOML parsing; regexes are compiled lazily
+/// on first highlight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrammarSpec {
+    /// Human-readable display name (e.g., `"Fero"`).
+    pub name: &'static str,
+    /// Canonical lowercase identifier (e.g., `"fero"`).
+    pub id: &'static str,
+    /// File extensions without leading dots (e.g., `&["fr"]`).
+    pub extensions: &'static [&'static str],
+    /// Alternative names or fence tags (e.g., `&["fero"]`).
+    pub aliases: &'static [&'static str],
+    /// Optional line-comment prefix (e.g., `Some("//")`).
+    pub line_comment: Option<&'static str>,
+    /// Optional block-comment `(open, close)` delimiters.
+    pub block_comment: Option<(&'static str, &'static str)>,
+    /// Matched bracket pairs (e.g., `&[("(", ")"), ("[", "]"), ("{", "}")]`).
+    pub brackets: &'static [(&'static str, &'static str)],
+    /// Context definitions (`"main"` must be present).
+    pub contexts: &'static [ContextSpec],
+}
+
+/// Trait implemented by types annotated with `#[derive(Syntax)]`.
+pub trait StaticGrammar {
+    /// Returns the compile-time validated static grammar specification.
+    fn spec() -> &'static GrammarSpec;
+
+    /// Constructs a lazily-compiled [`Grammar`] backed by [`Self::spec`].
+    fn grammar() -> Grammar {
+        Grammar::from_spec(Self::spec())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned parsed grammar (intermediate representation for TOML & derive macro)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) enum ParsedAction {
+    None,
+    Push(String),
+    Set(String),
+    Pop(usize),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ParsedEmbed {
+    None,
+    Static {
+        language: String,
+        end_pattern: String,
+        end_scope: HighlightKind,
+    },
+    Dynamic {
+        capture_group: usize,
+        end_pattern: String,
+        end_scope: HighlightKind,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedRule {
+    pub(crate) pattern: String,
+    pub(crate) scope: Option<HighlightKind>,
+    pub(crate) captures: Vec<CaptureScopeSpec>,
+    pub(crate) action: ParsedAction,
+    pub(crate) capture_end: Option<String>,
+    pub(crate) embed: ParsedEmbed,
+    pub(crate) symbol: Option<SymbolSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedContext {
+    pub(crate) name: String,
+    pub(crate) default_scope: HighlightKind,
+    pub(crate) rules: Vec<ParsedRule>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedGrammar {
+    pub(crate) name: String,
+    pub(crate) id: String,
+    pub(crate) extensions: Vec<String>,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) line_comment: Option<String>,
+    pub(crate) block_comment: Option<(String, String)>,
+    pub(crate) brackets: Vec<(String, String)>,
+    pub(crate) contexts: Vec<ParsedContext>,
+}
+
+// ---------------------------------------------------------------------------
+// Compiled runtime representation (lazy per-grammar via OnceLock)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) enum CompiledAction {
+    None,
+    Push(u16),
+    Set(u16),
+    Pop(usize),
+}
+
+#[derive(Clone)]
+pub(crate) enum CompiledEmbed {
+    None,
+    Static {
+        language: String,
+        end_regex: Regex,
+        end_scope: HighlightKind,
+    },
+    Dynamic {
+        capture_group: usize,
+        end_regex: Regex,
+        end_scope: HighlightKind,
+    },
+}
+
+impl CompiledEmbed {
+    pub(crate) fn is_dynamic(&self) -> bool {
+        match self {
+            CompiledEmbed::Dynamic { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn end_regex(&self) -> Option<&Regex> {
+        match self {
+            CompiledEmbed::None => None,
+            CompiledEmbed::Static { end_regex, .. } => Some(end_regex),
+            CompiledEmbed::Dynamic { end_regex, .. } => Some(end_regex),
+        }
+    }
+
+    pub(crate) fn end_scope(&self) -> HighlightKind {
+        match self {
+            CompiledEmbed::None => HighlightKind::Plain,
+            CompiledEmbed::Static { end_scope, .. } => *end_scope,
+            CompiledEmbed::Dynamic { end_scope, .. } => *end_scope,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CompiledRule {
+    pub(crate) regex: Regex,
+    pub(crate) scope: Option<HighlightKind>,
+    pub(crate) captures: Vec<CaptureScopeSpec>,
+    pub(crate) action: CompiledAction,
+    pub(crate) capture_end: Option<String>,
+    pub(crate) embed: CompiledEmbed,
+    pub(crate) symbol: Option<SymbolSpec>,
+    pub(crate) needs_captures: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct CompiledContext {
+    pub(crate) default_scope: HighlightKind,
+    pub(crate) rules: Vec<CompiledRule>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CompiledGrammar {
+    pub(crate) contexts: Vec<CompiledContext>,
+}
+
+// ---------------------------------------------------------------------------
+// Public Grammar handle
+// ---------------------------------------------------------------------------
+
+enum GrammarSource {
+    Static(&'static GrammarSpec),
+    Owned(ParsedGrammar),
+}
+
+struct GrammarInner {
+    source: GrammarSource,
+    compiled: OnceLock<CompiledGrammar>,
+}
+
+/// A syntax highlighting grammar for a single language.
+///
+/// Cloning a `Grammar` is cheap (reference-counted). Grammars created from a
+/// static [`GrammarSpec`] (including all built-ins and `#[derive(Syntax)]`
+/// grammars) defer regular-expression compilation until the first line is
+/// highlighted.
+#[derive(Clone)]
+pub struct Grammar {
+    inner: Arc<GrammarInner>,
+}
+
+impl fmt::Debug for Grammar {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Grammar")
+            .field("id", &self.id())
+            .field("name", &self.name())
+            .finish()
+    }
+}
+
+impl Grammar {
+    /// Creates a [`Grammar`] from a static [`GrammarSpec`].
+    ///
+    /// Regex compilation is deferred until the grammar is first used to
+    /// highlight a line.
+    pub fn from_spec(spec: &'static GrammarSpec) -> Grammar {
+        Grammar {
+            inner: Arc::new(GrammarInner {
+                source: GrammarSource::Static(spec),
+                compiled: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Parses and validates a declarative TOML grammar definition.
+    ///
+    /// Validates required metadata, scope names, context targets, symbol
+    /// kinds, and regular expressions immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError`] if the TOML is malformed, references unknown
+    /// contexts or scopes, or contains an invalid regular expression.
+    pub fn from_toml(src: &str) -> Result<Grammar, SyntaxError> {
+        let (parsed, compiled) = parse_and_validate_toml(src)?;
+        let cell = OnceLock::new();
+        let _ = cell.set(compiled);
+        Ok(Grammar {
+            inner: Arc::new(GrammarInner {
+                source: GrammarSource::Owned(parsed),
+                compiled: cell,
+            }),
+        })
+    }
+
+    /// Reads, parses, and validates a declarative TOML grammar file from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyntaxError::Io`] if the file cannot be read, or a grammar /
+    /// regex error if the contents are invalid.
+    pub fn from_file(path: &Path) -> Result<Grammar, SyntaxError> {
+        let content = fs::read_to_string(path).map_err(|e| SyntaxError::Io {
+            path: path.to_string_lossy().to_string(),
+            message: e.to_string(),
+        })?;
+        Grammar::from_toml(content.as_str())
+    }
+
+    /// Returns the human-readable language display name (e.g. `"Fero"`).
+    pub fn name(&self) -> &str {
+        match &self.inner.source {
+            GrammarSource::Static(s) => s.name,
+            GrammarSource::Owned(g) => g.name.as_str(),
+        }
+    }
+
+    /// Returns the canonical grammar identifier (e.g. `"fero"`).
+    pub fn id(&self) -> &str {
+        match &self.inner.source {
+            GrammarSource::Static(s) => s.id,
+            GrammarSource::Owned(g) => g.id.as_str(),
+        }
+    }
+
+    /// Returns the registered file extensions (without leading dots).
+    pub fn extensions(&self) -> Vec<&str> {
+        match &self.inner.source {
+            GrammarSource::Static(s) => s.extensions.to_vec(),
+            GrammarSource::Owned(g) => g.extensions.iter().map(|e| e.as_str()).collect(),
+        }
+    }
+
+    /// Returns the registered aliases (for example, Markdown fence tags).
+    pub fn aliases(&self) -> Vec<&str> {
+        match &self.inner.source {
+            GrammarSource::Static(s) => s.aliases.to_vec(),
+            GrammarSource::Owned(g) => g.aliases.iter().map(|a| a.as_str()).collect(),
+        }
+    }
+
+    /// Returns the line-comment prefix, if defined (e.g. `Some("//")`).
+    pub fn line_comment(&self) -> Option<&str> {
+        match &self.inner.source {
+            GrammarSource::Static(s) => s.line_comment,
+            GrammarSource::Owned(g) => g.line_comment.as_deref(),
+        }
+    }
+
+    /// Returns the block-comment `(open, close)` delimiters, if defined.
+    pub fn block_comment(&self) -> Option<(&str, &str)> {
+        match &self.inner.source {
+            GrammarSource::Static(s) => s.block_comment,
+            GrammarSource::Owned(g) => g
+                .block_comment
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str())),
+        }
+    }
+
+    /// Returns the configured bracket pairs (e.g. `[("(", ")"), ("[", "]"),
+    /// ("{", "}")]`).
+    pub fn brackets(&self) -> Vec<(&str, &str)> {
+        match &self.inner.source {
+            GrammarSource::Static(s) => s.brackets.to_vec(),
+            GrammarSource::Owned(g) => g
+                .brackets
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect(),
+        }
+    }
+
+    /// Returns the names of all contexts defined in this grammar.
+    pub fn context_names(&self) -> Vec<&str> {
+        match &self.inner.source {
+            GrammarSource::Static(s) => s.contexts.iter().map(|c| c.name).collect(),
+            GrammarSource::Owned(g) => g.contexts.iter().map(|c| c.name.as_str()).collect(),
+        }
+    }
+
+    /// Extracts lexical outline symbols from `text` using this grammar alone.
+    pub fn outline(&self, text: &str) -> Vec<Symbol> {
+        let hl = crate::engine::Highlighter::new(self);
+        hl.outline_text(text)
+    }
+
+    /// Returns the compiled regex/context representation, compiling on demand.
+    pub(crate) fn compiled(&self) -> &CompiledGrammar {
+        self.inner
+            .compiled
+            .get_or_init(|| match &self.inner.source {
+                GrammarSource::Static(spec) => compile_static_spec(spec)
+                    .unwrap_or_else(|e| panic!("invalid static grammar `{}`: {}", spec.id, e)),
+                GrammarSource::Owned(parsed) => compile_parsed_grammar(parsed)
+                    .unwrap_or_else(|e| panic!("invalid grammar `{}`: {}", parsed.id, e)),
+            })
+    }
+
+    /// Returns `true` if this grammar's regexes have already been compiled.
+    pub fn is_compiled(&self) -> bool {
+        self.inner.compiled.get().is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compilation helpers
+// ---------------------------------------------------------------------------
+
+fn compile_static_spec(spec: &'static GrammarSpec) -> Result<CompiledGrammar, SyntaxError> {
+    let mut name_to_idx: HashMap<&str, u16> = HashMap::new();
+    let mut ordered: Vec<&ContextSpec> = Vec::with_capacity(spec.contexts.len());
+
+    // Place "main" at index 0.
+    let mut found_main = false;
+    for ctx in spec.contexts.iter() {
+        if ctx.name == "main" {
+            ordered.push(ctx);
+            name_to_idx.insert("main", 0);
+            found_main = true;
+            break;
+        }
+    }
+    if !found_main {
+        return Err(SyntaxError::invalid(
+            format!(
+            "grammar `{}` is missing required `main` context",
+            spec.id
+        ),
+        ));
+    }
+    for ctx in spec.contexts.iter() {
+        if ctx.name == "main" {
+            continue;
+        }
+        let idx = ordered.len() as u16;
+        name_to_idx.insert(ctx.name, idx);
+        ordered.push(ctx);
+    }
+
+    let mut compiled_contexts: Vec<CompiledContext> = Vec::with_capacity(ordered.len());
+    for ctx in ordered.iter() {
+        let mut compiled_rules: Vec<CompiledRule> = Vec::with_capacity(ctx.rules.len());
+        for rule in ctx.rules.iter() {
+            let regex = Regex::new(rule.pattern).map_err(|e| SyntaxError::InvalidRegex {
+                context: ctx.name.to_string(),
+                pattern: rule.pattern.to_string(),
+                message: e.to_string(),
+            })?;
+            let action = match rule.action {
+                ActionSpec::None => CompiledAction::None,
+                ActionSpec::Push(target) => {
+                    let id = name_to_idx.get(target).copied().ok_or_else(|| {
+                        SyntaxError::invalid(
+                            format!(
+                            "context `{}` pushes unknown context `{}`",
+                            ctx.name, target
+                        ),
+                        )
+                    })?;
+                    CompiledAction::Push(id)
+                }
+                ActionSpec::Set(target) => {
+                    let id = name_to_idx.get(target).copied().ok_or_else(|| {
+                        SyntaxError::invalid(
+                            format!(
+                            "context `{}` sets unknown context `{}`",
+                            ctx.name, target
+                        ),
+                        )
+                    })?;
+                    CompiledAction::Set(id)
+                }
+                ActionSpec::Pop(n) => CompiledAction::Pop(n),
+            };
+            let embed = match rule.embed {
+                EmbedSpec::None => CompiledEmbed::None,
+                EmbedSpec::Static {
+                    language,
+                    end_pattern,
+                    end_scope,
+                } => {
+                    let end_regex =
+                        Regex::new(end_pattern).map_err(|e| SyntaxError::InvalidRegex {
+                            context: ctx.name.to_string(),
+                            pattern: end_pattern.to_string(),
+                            message: e.to_string(),
+                        })?;
+                    CompiledEmbed::Static {
+                        language: language.to_string(),
+                        end_regex,
+                        end_scope,
+                    }
+                }
+                EmbedSpec::Dynamic {
+                    capture_group,
+                    end_pattern,
+                    end_scope,
+                } => {
+                    let end_regex =
+                        Regex::new(end_pattern).map_err(|e| SyntaxError::InvalidRegex {
+                            context: ctx.name.to_string(),
+                            pattern: end_pattern.to_string(),
+                            message: e.to_string(),
+                        })?;
+                    CompiledEmbed::Dynamic {
+                        capture_group,
+                        end_regex,
+                        end_scope,
+                    }
+                }
+            };
+            let mut captures = rule.captures.to_vec();
+            captures.sort_by_key(|c| c.group);
+            let needs_captures = !captures.is_empty()
+                || rule.capture_end.is_some()
+                || embed.is_dynamic()
+                || rule.symbol.is_some();
+            compiled_rules.push(CompiledRule {
+                regex,
+                scope: rule.scope,
+                captures,
+                action,
+                capture_end: rule.capture_end.map(|s| s.to_string()),
+                embed,
+                symbol: rule.symbol,
+                needs_captures,
+            });
+        }
+        compiled_contexts.push(CompiledContext {
+            default_scope: ctx.default_scope,
+            rules: compiled_rules,
+        });
+    }
+
+    Ok(CompiledGrammar {
+        contexts: compiled_contexts,
+    })
+}
+
+pub(crate) fn compile_parsed_grammar(
+    parsed: &ParsedGrammar,
+) -> Result<CompiledGrammar, SyntaxError> {
+    let mut name_to_idx: HashMap<&str, u16> = HashMap::new();
+    for (idx, ctx) in parsed.contexts.iter().enumerate() {
+        name_to_idx.insert(ctx.name.as_str(), idx as u16);
+    }
+
+    let mut compiled_contexts: Vec<CompiledContext> = Vec::with_capacity(parsed.contexts.len());
+    for ctx in parsed.contexts.iter() {
+        let mut compiled_rules: Vec<CompiledRule> = Vec::with_capacity(ctx.rules.len());
+        for rule in ctx.rules.iter() {
+            let regex =
+                Regex::new(rule.pattern.as_str()).map_err(|e| SyntaxError::InvalidRegex {
+                    context: ctx.name.clone(),
+                    pattern: rule.pattern.clone(),
+                    message: e.to_string(),
+                })?;
+            let action = match &rule.action {
+                ParsedAction::None => CompiledAction::None,
+                ParsedAction::Push(target) => {
+                    let id = name_to_idx.get(target.as_str()).copied().ok_or_else(|| {
+                        SyntaxError::invalid(
+                            format!(
+                            "context `{}` pushes unknown context `{}`",
+                            ctx.name, target
+                        ),
+                        )
+                    })?;
+                    CompiledAction::Push(id)
+                }
+                ParsedAction::Set(target) => {
+                    let id = name_to_idx.get(target.as_str()).copied().ok_or_else(|| {
+                        SyntaxError::invalid(
+                            format!(
+                            "context `{}` sets unknown context `{}`",
+                            ctx.name, target
+                        ),
+                        )
+                    })?;
+                    CompiledAction::Set(id)
+                }
+                ParsedAction::Pop(n) => CompiledAction::Pop(*n),
+            };
+            let embed = match &rule.embed {
+                ParsedEmbed::None => CompiledEmbed::None,
+                ParsedEmbed::Static {
+                    language,
+                    end_pattern,
+                    end_scope,
+                } => {
+                    let end_regex =
+                        Regex::new(end_pattern.as_str()).map_err(
+                            |e| SyntaxError::InvalidRegex {
+                                context: ctx.name.clone(),
+                                pattern: end_pattern.clone(),
+                                message: e.to_string(),
+                            },
+                        )?;
+                    CompiledEmbed::Static {
+                        language: language.clone(),
+                        end_regex,
+                        end_scope: *end_scope,
+                    }
+                }
+                ParsedEmbed::Dynamic {
+                    capture_group,
+                    end_pattern,
+                    end_scope,
+                } => {
+                    let end_regex =
+                        Regex::new(end_pattern.as_str()).map_err(
+                            |e| SyntaxError::InvalidRegex {
+                                context: ctx.name.clone(),
+                                pattern: end_pattern.clone(),
+                                message: e.to_string(),
+                            },
+                        )?;
+                    CompiledEmbed::Dynamic {
+                        capture_group: *capture_group,
+                        end_regex,
+                        end_scope: *end_scope,
+                    }
+                }
+            };
+            let mut captures = rule.captures.clone();
+            captures.sort_by_key(|c| c.group);
+            let needs_captures = !captures.is_empty()
+                || rule.capture_end.is_some()
+                || embed.is_dynamic()
+                || rule.symbol.is_some();
+            compiled_rules.push(CompiledRule {
+                regex,
+                scope: rule.scope,
+                captures,
+                action,
+                capture_end: rule.capture_end.clone(),
+                embed,
+                symbol: rule.symbol,
+                needs_captures,
+            });
+        }
+        compiled_contexts.push(CompiledContext {
+            default_scope: ctx.default_scope,
+            rules: compiled_rules,
+        });
+    }
+
+    Ok(CompiledGrammar {
+        contexts: compiled_contexts,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// TOML Parser + Validator (shared by Grammar::from_toml and #[derive(Syntax)])
+// ---------------------------------------------------------------------------
+
+fn parse_string_list(table: &Table, key: &str) -> Result<Vec<String>, SyntaxError> {
+    let Some(val) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| SyntaxError::invalid(format!("`{}` must be an array of strings", key)))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr.iter() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| SyntaxError::invalid(format!("entries in `{}` must be strings", key)))?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_brackets(table: &Table) -> Result<Vec<(String, String)>, SyntaxError> {
+    let Some(val) = table.get("brackets") else {
+        return Ok(vec![
+            ("(".to_string(), ")".to_string()),
+            ("[".to_string(), "]".to_string()),
+            ("{".to_string(), "}".to_string()),
+        ]);
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        SyntaxError::invalid("`brackets` must be an array of [open, close] pairs")
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr.iter() {
+        let pair = entry.as_array().ok_or_else(|| {
+            SyntaxError::invalid("each entry in `brackets` must be a 2-element array")
+        })?;
+        if pair.len() != 2 {
+            return Err(SyntaxError::invalid(
+                "each entry in `brackets` must have exactly 2 strings",
+            ));
+        }
+        let open = pair[0]
+            .as_str()
+            .ok_or_else(|| SyntaxError::invalid("bracket opener must be a string"))?;
+        let close = pair[1]
+            .as_str()
+            .ok_or_else(|| SyntaxError::invalid("bracket closer must be a string"))?;
+        if open.is_empty() || close.is_empty() {
+            return Err(SyntaxError::invalid(
+                "bracket delimiters must be non-empty strings",
+            ));
+        }
+        out.push((open.to_string(), close.to_string()));
+    }
+    Ok(out)
+}
+
+fn parse_scope_str(ctx: &str, field: &str, name: &str) -> Result<HighlightKind, SyntaxError> {
+    HighlightKind::from_scope(name).ok_or_else(|| {
+        SyntaxError::invalid(
+            format!(
+            "unknown scope `{}` in `{}` of context `{}`",
+            name, field, ctx
+        ),
+        )
+    })
+}
+
+fn parse_rule(ctx_name: &str, rule_idx: usize, val: &Value) -> Result<ParsedRule, SyntaxError> {
+    let tbl = val.as_table().ok_or_else(|| {
+        SyntaxError::invalid(
+            format!(
+            "rule #{} in context `{}` must be a table",
+            rule_idx, ctx_name
+        ),
+        )
+    })?;
+
+    let pattern = tbl
+        .str("match")
+        .ok_or_else(|| {
+            SyntaxError::invalid(
+                format!(
+                "rule #{} in context `{}` is missing string field `match`",
+                rule_idx, ctx_name
+            ),
+            )
+        })?
+        .to_string();
+
+    let scope = match tbl.get("scope") {
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                SyntaxError::invalid(
+                    format!(
+                    "`scope` in rule #{} of context `{}` must be a string",
+                    rule_idx, ctx_name
+                ),
+                )
+            })?;
+            Some(parse_scope_str(ctx_name, "scope", s)?)
+        }
+        None => None,
+    };
+
+    let mut captures: Vec<CaptureScopeSpec> = Vec::new();
+    if let Some(cap_val) = tbl.get("captures") {
+        let cap_tbl = cap_val.as_table().ok_or_else(|| {
+            SyntaxError::invalid(
+                format!(
+                "`captures` in rule #{} of context `{}` must be a table",
+                rule_idx, ctx_name
+            ),
+            )
+        })?;
+        for (k, v) in cap_tbl.entries().into_iter() {
+            let group: usize = k.parse().map_err(|_| {
+                SyntaxError::invalid(
+                    format!(
+                    "capture key `{}` in rule #{} of context `{}` must be a non-negative integer",
+                    k, rule_idx, ctx_name
+                ),
+                )
+            })?;
+            let scope_name = v.as_str().ok_or_else(|| {
+                SyntaxError::invalid(
+                    format!(
+                    "capture `{}` in rule #{} of context `{}` must map to a scope string",
+                    k, rule_idx, ctx_name
+                ),
+                )
+            })?;
+            let kind = parse_scope_str(ctx_name, "captures", scope_name)?;
+            captures.push(CaptureScopeSpec { group, kind });
+        }
+        captures.sort_by_key(|c| c.group);
+    }
+
+    let push_val = tbl.get("push");
+    let set_val = tbl.get("set");
+    let pop_val = tbl.get("pop");
+    let embed_val = tbl.get("embed");
+    let embed_cap_val = tbl.get("embed_capture");
+
+    let mut transition_count = 0usize;
+    if push_val.is_some() {
+        transition_count += 1;
+    }
+    if set_val.is_some() {
+        transition_count += 1;
+    }
+    if pop_val.is_some() {
+        transition_count += 1;
+    }
+    if embed_val.is_some() || embed_cap_val.is_some() {
+        transition_count += 1;
+    }
+    if transition_count > 1 {
+        return Err(SyntaxError::invalid(
+            format!(
+            "rule #{} in context `{}` may specify at most one of `push`, `set`, `pop`, or `embed`/`embed_capture`",
+            rule_idx, ctx_name
+        ),
+        ));
+    }
+    if embed_val.is_some() && embed_cap_val.is_some() {
+        return Err(SyntaxError::invalid(
+            format!(
+            "rule #{} in context `{}` cannot specify both `embed` and `embed_capture`",
+            rule_idx, ctx_name
+        ),
+        ));
+    }
+
+    let action = if let Some(v) = push_val {
+        let target = v.as_str().ok_or_else(|| {
+            SyntaxError::invalid(
+                format!(
+                "`push` in rule #{} of context `{}` must be a string",
+                rule_idx, ctx_name
+            ),
+            )
+        })?;
+        ParsedAction::Push(target.to_string())
+    } else if let Some(v) = set_val {
+        let target = v.as_str().ok_or_else(|| {
+            SyntaxError::invalid(
+                format!(
+                "`set` in rule #{} of context `{}` must be a string",
+                rule_idx, ctx_name
+            ),
+            )
+        })?;
+        ParsedAction::Set(target.to_string())
+    } else if let Some(v) = pop_val {
+        if let Some(b) = v.as_bool() {
+            if b {
+                ParsedAction::Pop(1)
+            } else {
+                ParsedAction::None
+            }
+        } else if let Some(n) = v.as_integer() {
+            if n < 0 {
+                return Err(SyntaxError::invalid(
+                    format!(
+                    "`pop` in rule #{} of context `{}` must be non-negative",
+                    rule_idx, ctx_name
+                ),
+                ));
+            }
+            if n == 0 {
+                ParsedAction::None
+            } else {
+                ParsedAction::Pop(n as usize)
+            }
+        } else {
+            return Err(SyntaxError::invalid(
+                format!(
+                "`pop` in rule #{} of context `{}` must be a bool or integer",
+                rule_idx, ctx_name
+            ),
+            ));
+        }
+    } else {
+        ParsedAction::None
+    };
+
+    let capture_end = match tbl.get("capture_end") {
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                SyntaxError::invalid(
+                    format!(
+                    "`capture_end` in rule #{} of context `{}` must be a string",
+                    rule_idx, ctx_name
+                ),
+                )
+            })?;
+            Some(s.to_string())
+        }
+        None => None,
+    };
+
+    let embed_end_scope = match tbl.get("embed_end_scope") {
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                SyntaxError::invalid(
+                    format!(
+                    "`embed_end_scope` in rule #{} of context `{}` must be a string",
+                    rule_idx, ctx_name
+                ),
+                )
+            })?;
+            parse_scope_str(ctx_name, "embed_end_scope", s)?
+        }
+        None => scope.unwrap_or(HighlightKind::Plain),
+    };
+
+    let embed = if let Some(v) = embed_val {
+        let lang = v.as_str().ok_or_else(|| {
+            SyntaxError::invalid(
+                format!(
+                "`embed` in rule #{} of context `{}` must be a string",
+                rule_idx, ctx_name
+            ),
+            )
+        })?;
+        let end_pat = tbl.str("embed_end").ok_or_else(|| {
+            SyntaxError::invalid(
+                format!(
+                "rule #{} in context `{}` uses `embed` without `embed_end`",
+                rule_idx, ctx_name
+            ),
+            )
+        })?;
+        ParsedEmbed::Static {
+            language: lang.to_string(),
+            end_pattern: end_pat.to_string(),
+            end_scope: embed_end_scope,
+        }
+    } else if let Some(v) = embed_cap_val {
+        let cap_n = v.as_integer().ok_or_else(|| {
+            SyntaxError::invalid(
+                format!(
+                "`embed_capture` in rule #{} of context `{}` must be an integer",
+                rule_idx, ctx_name
+            ),
+            )
+        })?;
+        if cap_n < 0 {
+            return Err(SyntaxError::invalid(
+                format!(
+                "`embed_capture` in rule #{} of context `{}` must be non-negative",
+                rule_idx, ctx_name
+            ),
+            ));
+        }
+        let end_pat = tbl.str("embed_end").ok_or_else(|| {
+            SyntaxError::invalid(
+                format!(
+                "rule #{} in context `{}` uses `embed_capture` without `embed_end`",
+                rule_idx, ctx_name
+            ),
+            )
+        })?;
+        ParsedEmbed::Dynamic {
+            capture_group: cap_n as usize,
+            end_pattern: end_pat.to_string(),
+            end_scope: embed_end_scope,
+        }
+    } else {
+        ParsedEmbed::None
+    };
+
+    let symbol = match tbl.get("symbol") {
+        Some(v) => {
+            let sym_tbl = v.as_table().ok_or_else(|| {
+                SyntaxError::invalid(
+                    format!(
+                    "`symbol` in rule #{} of context `{}` must be a table",
+                    rule_idx, ctx_name
+                ),
+                )
+            })?;
+            let capture = match sym_tbl.get("capture") {
+                Some(cv) => {
+                    let n = cv.as_integer().ok_or_else(|| {
+                        SyntaxError::invalid(
+                            format!(
+                            "`symbol.capture` in rule #{} of context `{}` must be an integer",
+                            rule_idx, ctx_name
+                        ),
+                        )
+                    })?;
+                    if n < 0 {
+                        return Err(SyntaxError::invalid(
+                            format!(
+                            "`symbol.capture` in rule #{} of context `{}` must be non-negative",
+                            rule_idx, ctx_name
+                        ),
+                        ));
+                    }
+                    n as usize
+                }
+                None => 0,
+            };
+            let kind_str = sym_tbl.str("kind").ok_or_else(|| {
+                SyntaxError::invalid(
+                    format!(
+                    "`symbol.kind` in rule #{} of context `{}` is required",
+                    rule_idx, ctx_name
+                ),
+                )
+            })?;
+            let kind = SymbolKind::from_name(kind_str).ok_or_else(|| {
+                SyntaxError::invalid(
+                    format!(
+                    "unknown symbol kind `{}` in rule #{} of context `{}`",
+                    kind_str, rule_idx, ctx_name
+                ),
+                )
+            })?;
+            Some(SymbolSpec { capture, kind })
+        }
+        None => None,
+    };
+
+    Ok(ParsedRule {
+        pattern,
+        scope,
+        captures,
+        action,
+        capture_end,
+        embed,
+        symbol,
+    })
+}
+
+/// Parses and fully validates a declarative TOML grammar, compiling every
+/// regular expression to verify validity.
+pub(crate) fn parse_and_validate_toml(
+    src: &str,
+) -> Result<(ParsedGrammar, CompiledGrammar), SyntaxError> {
+    let root = toml::parse(src).map_err(|e| SyntaxError::Toml(e.to_string()))?;
+
+    let name = root
+        .str("name")
+        .ok_or_else(|| SyntaxError::invalid("missing required string field `name`"))?
+        .to_string();
+    if name.is_empty() {
+        return Err(SyntaxError::invalid("`name` must not be empty"));
+    }
+
+    let id = root
+        .str("id")
+        .ok_or_else(|| SyntaxError::invalid("missing required string field `id`"))?
+        .to_string();
+    if id.is_empty() {
+        return Err(SyntaxError::invalid("`id` must not be empty"));
+    }
+
+    let extensions = parse_string_list(&root, "extensions")?;
+    let aliases = parse_string_list(&root, "aliases")?;
+
+    let line_comment = match root.get("line_comment") {
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| SyntaxError::invalid("`line_comment` must be a string"))?
+                .to_string(),
+        ),
+        None => None,
+    };
+
+    let block_comment = match root.get("block_comment") {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                SyntaxError::invalid("`block_comment` must be a 2-element array of strings")
+            })?;
+            if arr.len() != 2 {
+                return Err(SyntaxError::invalid(
+                    "`block_comment` must contain exactly 2 strings [open, close]",
+                ));
+            }
+            let open = arr[0]
+                .as_str()
+                .ok_or_else(|| SyntaxError::invalid("`block_comment[0]` must be a string"))?;
+            let close = arr[1]
+                .as_str()
+                .ok_or_else(|| SyntaxError::invalid("`block_comment[1]` must be a string"))?;
+            Some((open.to_string(), close.to_string()))
+        }
+        None => None,
+    };
+
+    let brackets = parse_brackets(&root)?;
+
+    let contexts_tbl = root
+        .table("contexts")
+        .ok_or_else(|| SyntaxError::invalid("missing required `[contexts]` table"))?;
+
+    if !contexts_tbl.contains_key("main") {
+        return Err(SyntaxError::invalid(
+            "missing required `[contexts.main]` context",
+        ));
+    }
+
+    let mut contexts: Vec<ParsedContext> = Vec::with_capacity(contexts_tbl.len());
+
+    // Ensure "main" is placed at index 0.
+    let mut ordered_names: Vec<&str> = Vec::with_capacity(contexts_tbl.len());
+    ordered_names.push("main");
+    for k in contexts_tbl.keys().iter() {
+        if k.as_str() != "main" {
+            ordered_names.push(k.as_str());
+        }
+    }
+
+    for ctx_name in ordered_names.into_iter() {
+        let ctx_val = contexts_tbl.get(ctx_name).unwrap();
+        let ctx_tbl = ctx_val.as_table().ok_or_else(|| {
+            SyntaxError::invalid(format!("`contexts.{}` must be a table", ctx_name))
+        })?;
+        let default_scope = match ctx_tbl.get("default_scope") {
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    SyntaxError::invalid(
+                        format!(
+                        "`default_scope` in context `{}` must be a string",
+                        ctx_name
+                    ),
+                    )
+                })?;
+                parse_scope_str(ctx_name, "default_scope", s)?
+            }
+            None => HighlightKind::Plain,
+        };
+        let mut rules: Vec<ParsedRule> = Vec::new();
+        if let Some(rules_val) = ctx_tbl.get("rules") {
+            let arr = rules_val.as_array().ok_or_else(|| {
+                SyntaxError::invalid(
+                    format!(
+                    "`rules` in context `{}` must be an array",
+                    ctx_name
+                ),
+                )
+            })?;
+            rules.reserve(arr.len());
+            for (idx, rv) in arr.iter().enumerate() {
+                rules.push(parse_rule(ctx_name, idx, rv)?);
+            }
+        }
+        contexts.push(ParsedContext {
+            name: ctx_name.to_string(),
+            default_scope,
+            rules,
+        });
+    }
+
+    let parsed = ParsedGrammar {
+        name,
+        id,
+        extensions,
+        aliases,
+        line_comment,
+        block_comment,
+        brackets,
+        contexts,
+    };
+
+    let compiled = compile_parsed_grammar(&parsed)?;
+    Ok((parsed, compiled))
+}

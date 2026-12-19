@@ -1,0 +1,820 @@
+//! Built-in grammars for scripting, dynamic, and query languages:
+//! Python, JavaScript, TypeScript, Bash, Ruby, PHP, and SQL.
+
+use crate::{
+    grammar::{
+        ActionSpec, CaptureScopeSpec, ContextSpec, EMPTY_CAPTURES, EMPTY_RULES, EmbedSpec,
+        GrammarSpec, RuleSpec,
+    },
+    kind::{HighlightKind, SymbolKind},
+};
+
+static STD_BRACKETS: [(&str, &str); 3] = [("(", ")"), ("[", "]"), ("{", "}")];
+static SQL_BRACKETS: [(&str, &str); 2] = [("(", ")"), ("[", "]")];
+
+static CAP_KW_FN: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Keyword,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Function,
+    },
+];
+
+static CAP_KW_TYPE: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Keyword,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Type,
+    },
+];
+
+static CAP_KW_NS: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Keyword,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Namespace,
+    },
+];
+
+static CAP_CALL: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Function,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Bracket,
+    },
+];
+
+static CAP_METHOD_CALL: [CaptureScopeSpec; 3] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Punctuation,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Method,
+    },
+    CaptureScopeSpec {
+        group: 3,
+        kind: HighlightKind::Bracket,
+    },
+];
+
+static DQ_STRING_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(
+        r#"\\(?:[nrt0\\'"abfvx]|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\}|.)"#,
+        HighlightKind::Escape,
+    ),
+    RuleSpec::pop(r#"""#, HighlightKind::String),
+];
+
+static SQ_STRING_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r"\\.", HighlightKind::Escape),
+    RuleSpec::pop(r"'", HighlightKind::String),
+];
+
+static BACKTICK_STRING_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r"\\.", HighlightKind::Escape),
+    RuleSpec::pop(r"`", HighlightKind::String),
+];
+
+static BLOCK_COMMENT_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"\*/", HighlightKind::Comment)];
+static DOC_BLOCK_COMMENT_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"\*/", HighlightKind::DocComment)];
+
+// ---------------------------------------------------------------------------
+// 9. Python
+// ---------------------------------------------------------------------------
+
+static PY_MAIN_RULES: [RuleSpec; 21] = [
+    RuleSpec::simple(r"#.*", HighlightKind::Comment),
+    RuleSpec::push(
+        r#"\b[rRuUbBfF]{1,2}"""|""""#,
+        HighlightKind::String,
+        "triple_dq",
+    ),
+    RuleSpec::push(
+        r"\b[rRuUbBfF]{1,2}'''|'''",
+        HighlightKind::String,
+        "triple_sq",
+    ),
+    RuleSpec::push(
+        r#"\b[rRuUbBfF]{1,2}"|""#,
+        HighlightKind::String,
+        "dq_string",
+    ),
+    RuleSpec::push(r"\b[rRuUbBfF]{1,2}'|'", HighlightKind::String, "sq_string"),
+    RuleSpec::simple(r"@[a-zA-Z_][a-zA-Z0-9_.]*", HighlightKind::Attribute),
+    RuleSpec::symbol_rule(
+        r"\b(def)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+        &CAP_KW_FN,
+        2,
+        SymbolKind::Function,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(class)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Struct,
+    ),
+    RuleSpec::simple(
+        r"\b(?:if|elif|else|for|while|break|continue|return|yield|try|except|finally|raise|with|as|pass|match|case|await)\b",
+        HighlightKind::KeywordControl,
+    ),
+    RuleSpec::simple(
+        r"\b(?:def|class|lambda|import|from|global|nonlocal|del|assert|async|and|or|not|in|is)\b",
+        HighlightKind::Keyword,
+    ),
+    RuleSpec::simple(
+        r"\b(?:True|False|None|Ellipsis|NotImplemented)\b",
+        HighlightKind::Constant,
+    ),
+    RuleSpec::simple(
+        r"\b(?:int|float|str|bytes|bool|list|dict|set|tuple|frozenset|object|type|Any|Optional|Union|Callable|Iterable|Iterator|Sequence|Mapping)\b",
+        HighlightKind::Type,
+    ),
+    RuleSpec::simple(r"\b(?:self|cls)\b", HighlightKind::Variable),
+    RuleSpec::simple(
+        r"\b(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?[jJ]?)\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::captures(r"(\.)([a-zA-Z_][a-zA-Z0-9_]*)(\()", &CAP_METHOD_CALL),
+    RuleSpec::captures(r"\b([a-zA-Z_][a-zA-Z0-9_]*)(\()", &CAP_CALL),
+    RuleSpec::simple(r"\b[A-Z][A-Z0-9_]{2,}\b", HighlightKind::Constant),
+    RuleSpec::simple(r"\b[A-Z][a-zA-Z0-9_]*\b", HighlightKind::Type),
+    RuleSpec::simple(r"[()\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(
+        r":=|->|\*\*=?|//=?|[=!<>]=?|<<=?|>>=?|[+\-*/%&|^~]=?",
+        HighlightKind::Operator,
+    ),
+    RuleSpec::simple(r"[,;:.]", HighlightKind::Punctuation),
+];
+
+static PY_TRIPLE_DQ_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r"\\.", HighlightKind::Escape),
+    RuleSpec::pop(r#"""""#, HighlightKind::String),
+];
+
+static PY_TRIPLE_SQ_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r"\\.", HighlightKind::Escape),
+    RuleSpec::pop(r"'''", HighlightKind::String),
+];
+
+static PY_EXTS: [&str; 3] = ["py", "pyi", "pyw"];
+static PY_ALIASES: [&str; 3] = ["python", "py", "python3"];
+static PY_CTXS: [ContextSpec; 5] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &PY_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "triple_dq",
+        default_scope: HighlightKind::String,
+        rules: &PY_TRIPLE_DQ_RULES,
+    },
+    ContextSpec {
+        name: "triple_sq",
+        default_scope: HighlightKind::String,
+        rules: &PY_TRIPLE_SQ_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+];
+
+pub static PYTHON_SPEC: GrammarSpec = GrammarSpec {
+    name: "Python",
+    id: "python",
+    extensions: &PY_EXTS,
+    aliases: &PY_ALIASES,
+    line_comment: Some("#"),
+    block_comment: None,
+    brackets: &STD_BRACKETS,
+    contexts: &PY_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 10. JavaScript
+// ---------------------------------------------------------------------------
+
+static JS_MAIN_RULES: [RuleSpec; 20] = [
+    RuleSpec::simple(r"//.*", HighlightKind::Comment),
+    RuleSpec::push(r"/\*\*", HighlightKind::DocComment, "doc_block_comment"),
+    RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
+    RuleSpec::push(r"`", HighlightKind::String, "template_string"),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::symbol_rule(
+        r"\b(function)\s*\*?\s*([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        &CAP_KW_FN,
+        2,
+        SymbolKind::Function,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(class)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Struct,
+    ),
+    RuleSpec::simple(
+        r"\b(?:if|else|for|while|do|switch|case|default|return|break|continue|try|catch|finally|throw|yield|await|of)\b",
+        HighlightKind::KeywordControl,
+    ),
+    RuleSpec::simple(
+        r"\b(?:function|class|extends|const|let|var|async|new|delete|typeof|instanceof|in|void|this|super|import|export|from|as|static|get|set|debugger|with)\b",
+        HighlightKind::Keyword,
+    ),
+    RuleSpec::simple(
+        r"\b(?:true|false|null|undefined|NaN|Infinity)\b",
+        HighlightKind::Constant,
+    ),
+    RuleSpec::simple(
+        r"\b(?:Array|Object|String|Number|Boolean|Symbol|BigInt|Map|Set|WeakMap|WeakSet|Promise|Date|RegExp|Error|JSON|Math|console|window|document|globalThis)\b",
+        HighlightKind::Type,
+    ),
+    RuleSpec::simple(
+        r"\b(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?n?)\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::captures(r"(\.)([a-zA-Z_$][a-zA-Z0-9_$]*)(\()", &CAP_METHOD_CALL),
+    RuleSpec::captures(r"\b([a-zA-Z_$][a-zA-Z0-9_$]*)(\()", &CAP_CALL),
+    RuleSpec::simple(r"\b[A-Z][A-Z0-9_]{2,}\b", HighlightKind::Constant),
+    RuleSpec::simple(r"\b[A-Z][a-zA-Z0-9_]*\b", HighlightKind::Type),
+    RuleSpec::simple(r"[()\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(
+        r"=>|\.\.\.|===|!==|\?\?=?|&&=?|\|\|=?|\*\*=?|[=!<>]=?|<<=?|>>>?=?|[+\-*/%&|^~]=?|\+\+|--",
+        HighlightKind::Operator,
+    ),
+    RuleSpec::simple(r"[,;:.?]", HighlightKind::Punctuation),
+];
+
+static JS_EXTS: [&str; 4] = ["js", "mjs", "cjs", "jsx"];
+static JS_ALIASES: [&str; 4] = ["javascript", "js", "jsx", "node"];
+static JS_CTXS: [ContextSpec; 6] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &JS_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "block_comment",
+        default_scope: HighlightKind::Comment,
+        rules: &BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "doc_block_comment",
+        default_scope: HighlightKind::DocComment,
+        rules: &DOC_BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "template_string",
+        default_scope: HighlightKind::String,
+        rules: &BACKTICK_STRING_RULES,
+    },
+];
+
+pub static JAVASCRIPT_SPEC: GrammarSpec = GrammarSpec {
+    name: "JavaScript",
+    id: "javascript",
+    extensions: &JS_EXTS,
+    aliases: &JS_ALIASES,
+    line_comment: Some("//"),
+    block_comment: Some(("/*", "*/")),
+    brackets: &STD_BRACKETS,
+    contexts: &JS_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 11. TypeScript
+// ---------------------------------------------------------------------------
+
+static TS_MAIN_RULES: [RuleSpec; 25] = [
+    RuleSpec::simple(r"//.*", HighlightKind::Comment),
+    RuleSpec::push(r"/\*\*", HighlightKind::DocComment, "doc_block_comment"),
+    RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
+    RuleSpec::push(r"`", HighlightKind::String, "template_string"),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::simple(r"@[a-zA-Z_$][a-zA-Z0-9_$]*", HighlightKind::Attribute),
+    RuleSpec::symbol_rule(
+        r"\b(function)\s*\*?\s*([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        &CAP_KW_FN,
+        2,
+        SymbolKind::Function,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(class)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Struct,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(interface)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Trait,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(enum)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Enum,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(type)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Type,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(namespace)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        &CAP_KW_NS,
+        2,
+        SymbolKind::Module,
+    ),
+    RuleSpec::simple(
+        r"\b(?:if|else|for|while|do|switch|case|default|return|break|continue|try|catch|finally|throw|yield|await|of)\b",
+        HighlightKind::KeywordControl,
+    ),
+    RuleSpec::simple(
+        r"\b(?:function|class|interface|type|enum|namespace|declare|abstract|implements|extends|readonly|private|protected|public|override|satisfies|keyof|infer|is|asserts|const|let|var|async|new|delete|typeof|instanceof|in|void|this|super|import|export|from|as|static|get|set|module)\b",
+        HighlightKind::Keyword,
+    ),
+    RuleSpec::simple(
+        r"\b(?:true|false|null|undefined|NaN|Infinity)\b",
+        HighlightKind::Constant,
+    ),
+    RuleSpec::simple(
+        r"\b(?:any|unknown|never|void|string|number|boolean|bigint|symbol|object|Array|Record|Partial|Required|Readonly|Pick|Omit|Promise|Map|Set)\b",
+        HighlightKind::Type,
+    ),
+    RuleSpec::simple(
+        r"\b(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?n?)\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::captures(r"(\.)([a-zA-Z_$][a-zA-Z0-9_$]*)(\()", &CAP_METHOD_CALL),
+    RuleSpec::captures(r"\b([a-zA-Z_$][a-zA-Z0-9_$]*)(\()", &CAP_CALL),
+    RuleSpec::simple(r"\b[A-Z][A-Z0-9_]{2,}\b", HighlightKind::Constant),
+    RuleSpec::simple(r"\b[A-Z][a-zA-Z0-9_]*\b", HighlightKind::Type),
+    RuleSpec::simple(r"[()\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(
+        r"=>|\.\.\.|===|!==|\?\?=?|&&=?|\|\|=?|\*\*=?|[=!<>]=?|<<=?|>>>?=?|[+\-*/%&|^~]=?|\+\+|--",
+        HighlightKind::Operator,
+    ),
+    RuleSpec::simple(r"[,;:.?]", HighlightKind::Punctuation),
+];
+
+static TS_EXTS: [&str; 4] = ["ts", "mts", "cts", "tsx"];
+static TS_ALIASES: [&str; 3] = ["typescript", "ts", "tsx"];
+static TS_CTXS: [ContextSpec; 6] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &TS_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "block_comment",
+        default_scope: HighlightKind::Comment,
+        rules: &BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "doc_block_comment",
+        default_scope: HighlightKind::DocComment,
+        rules: &DOC_BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "template_string",
+        default_scope: HighlightKind::String,
+        rules: &BACKTICK_STRING_RULES,
+    },
+];
+
+pub static TYPESCRIPT_SPEC: GrammarSpec = GrammarSpec {
+    name: "TypeScript",
+    id: "typescript",
+    extensions: &TS_EXTS,
+    aliases: &TS_ALIASES,
+    line_comment: Some("//"),
+    block_comment: Some(("/*", "*/")),
+    brackets: &STD_BRACKETS,
+    contexts: &TS_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 12. Bash / Shell
+// ---------------------------------------------------------------------------
+
+static BASH_MAIN_RULES: [RuleSpec; 15] = [
+    RuleSpec::simple(r"^#!.*", HighlightKind::Attribute),
+    RuleSpec::simple(r"#.*", HighlightKind::Comment),
+    RuleSpec {
+        pattern: r#"<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#,
+        scope: Some(HighlightKind::String),
+        captures: &EMPTY_CAPTURES,
+        action: ActionSpec::Push("heredoc"),
+        capture_end: Some("\\1"),
+        embed: EmbedSpec::None,
+        symbol: None,
+    },
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::simple(
+        r"\$\{[^}]+\}|\$[a-zA-Z_][a-zA-Z0-9_]*|\$[0-9@#?$!*-]",
+        HighlightKind::Variable,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(function)\s+([a-zA-Z_][a-zA-Z0-9_-]*)",
+        &CAP_KW_FN,
+        2,
+        SymbolKind::Function,
+    ),
+    RuleSpec::symbol_rule(
+        r"^\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*(\(\))",
+        &CAP_CALL,
+        1,
+        SymbolKind::Function,
+    ),
+    RuleSpec::simple(
+        r"\b(?:if|then|elif|else|fi|for|in|do|done|while|until|case|esac|select|return|break|continue|exit)\b",
+        HighlightKind::KeywordControl,
+    ),
+    RuleSpec::simple(
+        r"\b(?:function|local|export|readonly|declare|typeset|unset|shift|source|eval|exec|trap|set|shopt|alias|unalias)\b",
+        HighlightKind::Keyword,
+    ),
+    RuleSpec::simple(r"\b(?:true|false)\b", HighlightKind::Constant),
+    RuleSpec::simple(r"\b[0-9]+\b", HighlightKind::Number),
+    RuleSpec::simple(r"[()\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(r"&&|\|\||;;|<<|>>|[|&<>!=]=?", HighlightKind::Operator),
+    RuleSpec::simple(r"[;:]", HighlightKind::Punctuation),
+];
+
+static BASH_DQ_RULES: [RuleSpec; 3] = [
+    RuleSpec::simple(r"\\.", HighlightKind::Escape),
+    RuleSpec::simple(
+        r"\$\{[^}]+\}|\$[a-zA-Z_][a-zA-Z0-9_]*",
+        HighlightKind::Variable,
+    ),
+    RuleSpec::pop(r#"""#, HighlightKind::String),
+];
+
+static BASH_SQ_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"'", HighlightKind::String)];
+
+static BASH_EXTS: [&str; 3] = ["sh", "bash", "zsh"];
+static BASH_ALIASES: [&str; 4] = ["bash", "sh", "shell", "zsh"];
+static BASH_CTXS: [ContextSpec; 4] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &BASH_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &BASH_DQ_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &BASH_SQ_RULES,
+    },
+    ContextSpec {
+        name: "heredoc",
+        default_scope: HighlightKind::String,
+        rules: &EMPTY_RULES,
+    },
+];
+
+pub static BASH_SPEC: GrammarSpec = GrammarSpec {
+    name: "Bash",
+    id: "bash",
+    extensions: &BASH_EXTS,
+    aliases: &BASH_ALIASES,
+    line_comment: Some("#"),
+    block_comment: None,
+    brackets: &STD_BRACKETS,
+    contexts: &BASH_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 13. Ruby
+// ---------------------------------------------------------------------------
+
+static RUBY_MAIN_RULES: [RuleSpec; 18] = [
+    RuleSpec::simple(r"#.*", HighlightKind::Comment),
+    RuleSpec::push(r"^=begin\b", HighlightKind::Comment, "block_comment"),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::simple(r":[a-zA-Z_][a-zA-Z0-9_!?]*", HighlightKind::Label),
+    RuleSpec::simple(
+        r"@@?[a-zA-Z_][a-zA-Z0-9_]*|\$[a-zA-Z_][a-zA-Z0-9_]*",
+        HighlightKind::Variable,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(def)\s+(?:self\.)?([a-zA-Z_][a-zA-Z0-9_!?=]*)",
+        &CAP_KW_FN,
+        2,
+        SymbolKind::Function,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(class)\s+([A-Z][a-zA-Z0-9_:]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Struct,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(module)\s+([A-Z][a-zA-Z0-9_:]*)",
+        &CAP_KW_NS,
+        2,
+        SymbolKind::Module,
+    ),
+    RuleSpec::simple(
+        r"\b(?:if|elsif|else|unless|case|when|while|until|for|in|do|end|begin|rescue|ensure|retry|raise|return|break|next|redo|yield|then)\b",
+        HighlightKind::KeywordControl,
+    ),
+    RuleSpec::simple(
+        r"\b(?:def|class|module|alias|and|or|not|defined\?|self|super|require|require_relative|include|extend|prepend|attr_reader|attr_writer|attr_accessor|private|protected|public|lambda|proc)\b",
+        HighlightKind::Keyword,
+    ),
+    RuleSpec::simple(r"\b(?:true|false|nil)\b", HighlightKind::Constant),
+    RuleSpec::simple(
+        r"\b(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::simple(r"\b[A-Z][A-Z0-9_]{2,}\b", HighlightKind::Constant),
+    RuleSpec::simple(r"\b[A-Z][a-zA-Z0-9_]*\b", HighlightKind::Type),
+    RuleSpec::simple(r"[()\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(
+        r"::|=>|<=>|===|=~|!~|\.\.\.?|&&|\|\||[=!<>]=?|[+\-*/%&|^~]=?",
+        HighlightKind::Operator,
+    ),
+    RuleSpec::simple(r"[,;:.?]", HighlightKind::Punctuation),
+];
+
+static RUBY_BLOCK_COMMENT_RULES: [RuleSpec; 1] =
+    [RuleSpec::pop(r"^=end\b", HighlightKind::Comment)];
+static RUBY_EXTS: [&str; 3] = ["rb", "rake", "gemspec"];
+static RUBY_ALIASES: [&str; 2] = ["ruby", "rb"];
+static RUBY_CTXS: [ContextSpec; 4] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &RUBY_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "block_comment",
+        default_scope: HighlightKind::Comment,
+        rules: &RUBY_BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+];
+
+pub static RUBY_SPEC: GrammarSpec = GrammarSpec {
+    name: "Ruby",
+    id: "ruby",
+    extensions: &RUBY_EXTS,
+    aliases: &RUBY_ALIASES,
+    line_comment: Some("#"),
+    block_comment: Some(("=begin", "=end")),
+    brackets: &STD_BRACKETS,
+    contexts: &RUBY_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 14. PHP
+// ---------------------------------------------------------------------------
+
+static PHP_MAIN_RULES: [RuleSpec; 21] = [
+    RuleSpec::simple(r"<\?(?:php|=)?|\?>", HighlightKind::Tag),
+    RuleSpec::simple(r"(?://|#).*", HighlightKind::Comment),
+    RuleSpec::push(r"/\*\*", HighlightKind::DocComment, "doc_block_comment"),
+    RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::simple(r"\$[a-zA-Z_][a-zA-Z0-9_]*", HighlightKind::Variable),
+    RuleSpec::symbol_rule(
+        r"\b(function)\s+&?\s*([a-zA-Z_][a-zA-Z0-9_]*)",
+        &CAP_KW_FN,
+        2,
+        SymbolKind::Function,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(class)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Struct,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(interface|trait)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Trait,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(enum)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Enum,
+    ),
+    RuleSpec::symbol_rule(
+        r"\b(namespace)\s+([a-zA-Z_][a-zA-Z0-9_\\]*)",
+        &CAP_KW_NS,
+        2,
+        SymbolKind::Module,
+    ),
+    RuleSpec::simple(
+        r"\b(?:if|elseif|else|endif|for|endfor|foreach|endforeach|while|endwhile|do|switch|endswitch|case|default|match|return|break|continue|try|catch|finally|throw|yield)\b",
+        HighlightKind::KeywordControl,
+    ),
+    RuleSpec::simple(
+        r"\b(?:function|fn|class|interface|trait|enum|extends|implements|namespace|use|public|protected|private|static|final|abstract|readonly|const|var|new|clone|instanceof|echo|print|require|require_once|include|include_once|global|as|and|or|xor)\b",
+        HighlightKind::Keyword,
+    ),
+    RuleSpec::simple(
+        r"\b(?:true|false|null|TRUE|FALSE|NULL)\b",
+        HighlightKind::Constant,
+    ),
+    RuleSpec::simple(
+        r"\b(?:int|float|string|bool|array|object|callable|iterable|mixed|void|never|self|parent|static)\b",
+        HighlightKind::Type,
+    ),
+    RuleSpec::simple(
+        r"\b(?:0x[0-9a-fA-F_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::captures(r"\b([a-zA-Z_][a-zA-Z0-9_]*)(\()", &CAP_CALL),
+    RuleSpec::simple(r"[()\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(
+        r"::|->|\?->|=>|===|!==|<=>|\?\?=?|&&|\|\||[=!<>]=?|[+\-*/%&|^~.=]=?",
+        HighlightKind::Operator,
+    ),
+    RuleSpec::simple(r"[,;:]", HighlightKind::Punctuation),
+];
+
+static PHP_EXTS: [&str; 2] = ["php", "phtml"];
+static PHP_ALIASES: [&str; 1] = ["php"];
+static PHP_CTXS: [ContextSpec; 5] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &PHP_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "block_comment",
+        default_scope: HighlightKind::Comment,
+        rules: &BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "doc_block_comment",
+        default_scope: HighlightKind::DocComment,
+        rules: &DOC_BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+];
+
+pub static PHP_SPEC: GrammarSpec = GrammarSpec {
+    name: "PHP",
+    id: "php",
+    extensions: &PHP_EXTS,
+    aliases: &PHP_ALIASES,
+    line_comment: Some("//"),
+    block_comment: Some(("/*", "*/")),
+    brackets: &STD_BRACKETS,
+    contexts: &PHP_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 15. SQL
+// ---------------------------------------------------------------------------
+
+static SQL_MAIN_RULES: [RuleSpec; 13] = [
+    RuleSpec::simple(r"--.*", HighlightKind::Comment),
+    RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::push(r#"""#, HighlightKind::Property, "dq_ident"),
+    RuleSpec::symbol_rule(
+        r"(?i)\b(CREATE(?:\s+OR\s+REPLACE)?\s+(?:TABLE|VIEW|INDEX|FUNCTION|PROCEDURE))\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_.]*)",
+        &CAP_KW_TYPE,
+        2,
+        SymbolKind::Struct,
+    ),
+    RuleSpec::simple(
+        r"(?i)\b(?:SELECT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|FULL|OUTER|CROSS|ON|GROUP|BY|HAVING|ORDER|ASC|DESC|LIMIT|OFFSET|UNION|ALL|INTERSECT|EXCEPT|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|ALTER|DROP|TABLE|VIEW|INDEX|TRIGGER|FUNCTION|PROCEDURE|DATABASE|SCHEMA|IF|EXISTS|CASE|WHEN|THEN|ELSE|END|BEGIN|COMMIT|ROLLBACK|TRANSACTION|WITH|RECURSIVE|AS|DISTINCT|AND|OR|NOT|IN|IS|LIKE|ILIKE|BETWEEN|PRIMARY|KEY|FOREIGN|REFERENCES|UNIQUE|CHECK|DEFAULT|CONSTRAINT|AUTOINCREMENT|RETURNING|EXPLAIN|ANALYZE)\b",
+        HighlightKind::Keyword,
+    ),
+    RuleSpec::simple(r"(?i)\b(?:TRUE|FALSE|NULL)\b", HighlightKind::Constant),
+    RuleSpec::simple(
+        r"(?i)\b(?:INT|INTEGER|BIGINT|SMALLINT|TINYINT|SERIAL|BIGSERIAL|FLOAT|DOUBLE|REAL|DECIMAL|NUMERIC|BOOLEAN|BOOL|CHAR|VARCHAR|TEXT|BLOB|BYTEA|DATE|TIME|TIMESTAMP|TIMESTAMPTZ|INTERVAL|UUID|JSON|JSONB)\b",
+        HighlightKind::Type,
+    ),
+    RuleSpec::simple(
+        r"\b[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::captures(r"\b([a-zA-Z_][a-zA-Z0-9_]*)(\()", &CAP_CALL),
+    RuleSpec::simple(r"[()\[\]]", HighlightKind::Bracket),
+    RuleSpec::simple(r"<>|!=|<=|>=|\|\||::|[=<>+\-*/%]", HighlightKind::Operator),
+    RuleSpec::simple(r"[,;.]", HighlightKind::Punctuation),
+];
+
+static SQL_SQ_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r"''", HighlightKind::Escape),
+    RuleSpec::pop(r"'", HighlightKind::String),
+];
+
+static SQL_DQ_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r#""""#, HighlightKind::Escape),
+    RuleSpec::pop(r#"""#, HighlightKind::Property),
+];
+
+static SQL_EXTS: [&str; 1] = ["sql"];
+static SQL_ALIASES: [&str; 5] = ["sql", "postgres", "postgresql", "sqlite", "mysql"];
+static SQL_CTXS: [ContextSpec; 4] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &SQL_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "block_comment",
+        default_scope: HighlightKind::Comment,
+        rules: &BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQL_SQ_RULES,
+    },
+    ContextSpec {
+        name: "dq_ident",
+        default_scope: HighlightKind::Property,
+        rules: &SQL_DQ_RULES,
+    },
+];
+
+pub static SQL_SPEC: GrammarSpec = GrammarSpec {
+    name: "SQL",
+    id: "sql",
+    extensions: &SQL_EXTS,
+    aliases: &SQL_ALIASES,
+    line_comment: Some("--"),
+    block_comment: Some(("/*", "*/")),
+    brackets: &SQL_BRACKETS,
+    contexts: &SQL_CTXS,
+};

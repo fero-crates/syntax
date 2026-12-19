@@ -1,0 +1,202 @@
+//! Pure-Fero, zero-C/zero-WASM, linear-time declarative state-machine syntax
+//! highlighting, language injection, lexical bracket matching, and symbol
+//! outline extraction.
+//!
+//! Designed for editors (such as Obelus), `fero doc`, and CLI tools, `syntax`
+//! supports **both** runtime TOML grammar loading ([`Grammar::from_toml`],
+//! [`Grammar::from_file`], [`SyntaxSet::load_dir`]) and compile-time
+//! `#[derive(Syntax)]` pre-parsed static embedding with zero runtime TOML
+//! overhead and lazy per-language regex compilation.
+//!
+//! # Quick Start
+//!
+//! ```
+//! use syntax::{HighlightKind, LineState, SyntaxSet};
+//!
+//! let set = SyntaxSet::builtin();
+//! let fero = set.find_by_extension("fr").unwrap();
+//! let hl = set.highlighter(fero);
+//!
+//! let (tokens, state) = hl.highlight_line(&LineState::root(), "pub fn add(a: i32) -> i32 {");
+//! assert!(state.is_root());
+//! assert_eq!(tokens[0].kind, HighlightKind::Keyword);
+//! assert!(tokens.iter().any(|t| t.kind == HighlightKind::Function));
+//! ```
+//!
+//! # Incremental Document Highlighting & Bracket Matching
+//!
+//! ```
+//! use syntax::{DocumentHighlight, SyntaxSet, brackets_around, match_bracket};
+//!
+//! let set = SyntaxSet::builtin();
+//! let fero = set.find_by_name("fero").unwrap();
+//! let hl = set.highlighter(fero);
+//!
+//! let lines = vec![
+//!     "fn demo() {",
+//!     "    let s = \"}\"; // ignored inside string",
+//!     "    call(1, 2);",
+//!     "}",
+//! ];
+//! let doc = DocumentHighlight::new(&hl, lines.as_slice());
+//! // Opening `{` on line 0 col 10 matches closing `}` on line 3 col 0.
+//! assert_eq!(match_bracket(lines.as_slice(), &doc, 0, 10), Some((3, 0)));
+//! // Cursor inside `call(1, 2)` finds the enclosing `(...)`.
+//! assert_eq!(brackets_around(lines.as_slice(), &doc, 2, 10), Some(((2, 8), (2, 13))));
+//! ```
+//!
+//! # Language Injection
+//!
+//! ```
+//! use syntax::{HighlightKind, LineState, SyntaxSet};
+//!
+//! let set = SyntaxSet::builtin();
+//! let md = set.find_by_extension("md").unwrap();
+//! let hl = set.highlighter(md);
+//!
+//! let (_, st) = hl.highlight_line(&LineState::root(), "```rust");
+//! let (toks, st) = hl.highlight_line(&st, "fn main() {}");
+//! assert!(toks.iter().any(|t| t.kind == HighlightKind::Keyword));
+//! assert!(toks.iter().any(|t| t.kind == HighlightKind::Function));
+//! let (_, st) = hl.highlight_line(&st, "```");
+//! assert!(st.is_root());
+//! ```
+//!
+//! # Runtime Custom Grammars
+//!
+//! ```
+//! use syntax::{Grammar, HighlightKind, Highlighter, LineState};
+//!
+//! let toml_src = r##"
+//! name = "Mini"
+//! id = "mini"
+//! extensions = ["mini"]
+//!
+//! [contexts.main]
+//! rules = [
+//!   { match = "#.*", scope = "comment" },
+//!   { match = "\\b(def)\\s+([a-z_]+)", captures = { 1 = "keyword", 2 = "function" }, symbol = { capture = 2, kind = "function" } },
+//! ]
+//! "##;
+//!
+//! let g = Grammar::from_toml(toml_src).unwrap();
+//! let hl = Highlighter::new(&g);
+//! let (toks, _) = hl.highlight_line(&LineState::root(), "def hello # greet");
+//! assert_eq!(toks[0].kind, HighlightKind::Keyword);
+//! assert!(toks.iter().any(|t| t.kind == HighlightKind::Function));
+//! assert!(toks.iter().any(|t| t.kind == HighlightKind::Comment));
+//! ```
+
+pub mod builtins;
+#[doc(hidden)]
+pub mod derive;
+mod engine;
+mod error;
+mod grammar;
+mod kind;
+
+#[doc(hidden)]
+pub use self::grammar::{EMPTY_BRACKETS, EMPTY_CAPTURES, EMPTY_RULES, EMPTY_STRS};
+pub use self::{
+    derive::Syntax,
+    engine::{
+        DEFAULT_MAX_LINE_LEN, DocumentHighlight, Highlighter, LineState, SyntaxSet,
+        brackets_around, is_name_at, match_bracket,
+    },
+    error::SyntaxError,
+    grammar::{
+        ActionSpec, CaptureScopeSpec, ContextSpec, EmbedSpec, Grammar, GrammarSpec, RuleSpec,
+        StaticGrammar, SymbolSpec,
+    },
+    kind::{HighlightKind, Symbol, SymbolKind, Token},
+};
+
+#[cfg(test)]
+mod tests {
+    use std::macros::TypeInfo;
+
+    use super::*;
+
+    #[test]
+    fn highlight_kind_round_trip_and_predicates() {
+        let all = [
+            HighlightKind::Plain,
+            HighlightKind::Comment,
+            HighlightKind::DocComment,
+            HighlightKind::String,
+            HighlightKind::Escape,
+            HighlightKind::Number,
+            HighlightKind::Keyword,
+            HighlightKind::KeywordControl,
+            HighlightKind::Type,
+            HighlightKind::Function,
+            HighlightKind::Method,
+            HighlightKind::Variable,
+            HighlightKind::Parameter,
+            HighlightKind::Property,
+            HighlightKind::Constant,
+            HighlightKind::Macro,
+            HighlightKind::Attribute,
+            HighlightKind::Operator,
+            HighlightKind::Punctuation,
+            HighlightKind::Bracket,
+            HighlightKind::Tag,
+            HighlightKind::Label,
+            HighlightKind::Namespace,
+            HighlightKind::Heading,
+            HighlightKind::Emphasis,
+            HighlightKind::Strong,
+            HighlightKind::Link,
+            HighlightKind::Code,
+            HighlightKind::DiffAdd,
+            HighlightKind::DiffDelete,
+        ];
+        assert_eq!(all.len(), 30);
+        for &k in all.iter() {
+            let s = k.as_str();
+            assert_eq!(HighlightKind::from_scope(s), Some(k));
+        }
+
+        assert!(HighlightKind::Comment.is_comment_or_string());
+        assert!(HighlightKind::DocComment.is_comment_or_string());
+        assert!(HighlightKind::String.is_comment_or_string());
+        assert!(HighlightKind::Escape.is_comment_or_string());
+        assert!(!HighlightKind::Plain.is_comment_or_string());
+        assert!(!HighlightKind::Keyword.is_comment_or_string());
+
+        let name_kinds = [
+            HighlightKind::Plain,
+            HighlightKind::Variable,
+            HighlightKind::Parameter,
+            HighlightKind::Property,
+            HighlightKind::Function,
+            HighlightKind::Method,
+            HighlightKind::Type,
+            HighlightKind::Constant,
+            HighlightKind::Namespace,
+            HighlightKind::Macro,
+            HighlightKind::Tag,
+            HighlightKind::Label,
+        ];
+        for &k in all.iter() {
+            assert_eq!(k.is_name(), name_kinds.contains(&k));
+        }
+    }
+
+    enum NotAStruct {
+        A,
+    }
+
+    struct MissingAttr;
+
+    #[test]
+    fn derive_macro_compile_time_diagnostics() {
+        // Enums are rejected.
+        let err = derive::syntax_derive(&TypeInfo::of::<NotAStruct>()).unwrap_err();
+        assert!(err.msg.contains("only supported on structs"));
+
+        // Missing #[syntax(...)] attribute is rejected.
+        let err = derive::syntax_derive(&TypeInfo::of::<MissingAttr>()).unwrap_err();
+        assert!(err.msg.contains("#[syntax(path ="));
+    }
+}

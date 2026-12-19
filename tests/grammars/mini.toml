@@ -1,0 +1,40 @@
+name = "MiniLang"
+id = "minilang"
+extensions = ["mini", "mlg"]
+aliases = ["mini", "minilang"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+brackets = [["(", ")"], ["[", "]"], ["{", "}"]]
+
+[contexts.main]
+rules = [
+  { match = "///.*", scope = "doc_comment" },
+  { match = "//.*", scope = "comment" },
+  { match = "/\\*", scope = "comment", push = "block_comment" },
+  { match = "r(#*)\"", scope = "string", push = "raw_string", capture_end = "\"\\1" },
+  { match = "\"", scope = "string", push = "string" },
+  { match = "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)", captures = { 1 = "keyword", 2 = "function" }, symbol = { capture = 2, kind = "function" } },
+  { match = "\\b(struct)\\s+([a-zA-Z_][a-zA-Z0-9_]*)", captures = { 1 = "keyword", 2 = "type" }, symbol = { capture = 2, kind = "struct" } },
+  { match = "\\b(if|else|while|return)\\b", scope = "keyword_control" },
+  { match = "\\b(fn|let|struct|pub)\\b", scope = "keyword" },
+  { match = "\\b[0-9]+\\b", scope = "number" },
+  { match = "[()\\[\\]{}]", scope = "bracket" },
+]
+
+[contexts.block_comment]
+default_scope = "comment"
+rules = [
+  { match = "/\\*", scope = "comment", push = "block_comment" },
+  { match = "\\*/", scope = "comment", pop = true },
+]
+
+[contexts.string]
+default_scope = "string"
+rules = [
+  { match = "\\\\.", scope = "escape" },
+  { match = "\"", scope = "string", pop = true },
+]
+
+[contexts.raw_string]
+default_scope = "string"
+rules = []

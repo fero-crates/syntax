@@ -1,0 +1,609 @@
+//! Built-in grammars for configuration, data, web, markup, and diff formats:
+//! TOML, JSON, YAML, CSS, HTML (with JS/CSS injection), Markdown (with fenced
+//! code block injection), and Diff.
+
+use crate::{
+    grammar::{
+        ActionSpec, CaptureScopeSpec, ContextSpec, EmbedSpec, GrammarSpec, RuleSpec, SymbolSpec,
+    },
+    kind::{HighlightKind, SymbolKind},
+};
+
+static STD_BRACKETS: [(&str, &str); 3] = [("(", ")"), ("[", "]"), ("{", "}")];
+static DATA_BRACKETS: [(&str, &str); 2] = [("[", "]"), ("{", "}")];
+static HTML_BRACKETS: [(&str, &str); 4] = [("<", ">"), ("(", ")"), ("[", "]"), ("{", "}")];
+
+static DQ_STRING_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(
+        r#"\\(?:[nrtbf\\"']|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)"#,
+        HighlightKind::Escape,
+    ),
+    RuleSpec::pop(r#"""#, HighlightKind::String),
+];
+
+static SQ_STRING_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"'", HighlightKind::String)];
+
+static TRIPLE_DQ_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r#"\\."#, HighlightKind::Escape),
+    RuleSpec::pop(r#"""""#, HighlightKind::String),
+];
+
+static TRIPLE_SQ_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"'''", HighlightKind::String)];
+
+static CSS_BLOCK_COMMENT_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"\*/", HighlightKind::Comment)];
+
+// ---------------------------------------------------------------------------
+// 16. TOML
+// ---------------------------------------------------------------------------
+
+static CAP_TOML_TABLE: [CaptureScopeSpec; 3] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Bracket,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Heading,
+    },
+    CaptureScopeSpec {
+        group: 3,
+        kind: HighlightKind::Bracket,
+    },
+];
+
+static CAP_TOML_KEY: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Property,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Operator,
+    },
+];
+
+static TOML_MAIN_RULES: [RuleSpec; 13] = [
+    RuleSpec::simple(r"#.*", HighlightKind::Comment),
+    RuleSpec::symbol_rule(
+        r"^\s*(\[\[?)([^\]]+)(\]\]?)",
+        &CAP_TOML_TABLE,
+        2,
+        SymbolKind::Heading,
+    ),
+    RuleSpec::push(r#"""""#, HighlightKind::String, "triple_dq"),
+    RuleSpec::push(r"'''", HighlightKind::String, "triple_sq"),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::captures(r"([a-zA-Z0-9_.-]+)\s*(=)", &CAP_TOML_KEY),
+    RuleSpec::simple(r"\b(?:true|false|inf|nan)\b", HighlightKind::Constant),
+    RuleSpec::simple(
+        r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})?)?\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::simple(
+        r"\b(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[+-]?[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::simple(r"[\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(r"=", HighlightKind::Operator),
+    RuleSpec::simple(r"[,.:]", HighlightKind::Punctuation),
+];
+
+static TOML_EXTS: [&str; 1] = ["toml"];
+static TOML_ALIASES: [&str; 1] = ["toml"];
+static TOML_CTXS: [ContextSpec; 5] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &TOML_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "triple_dq",
+        default_scope: HighlightKind::String,
+        rules: &TRIPLE_DQ_RULES,
+    },
+    ContextSpec {
+        name: "triple_sq",
+        default_scope: HighlightKind::String,
+        rules: &TRIPLE_SQ_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+];
+
+pub static TOML_SPEC: GrammarSpec = GrammarSpec {
+    name: "TOML",
+    id: "toml",
+    extensions: &TOML_EXTS,
+    aliases: &TOML_ALIASES,
+    line_comment: Some("#"),
+    block_comment: None,
+    brackets: &DATA_BRACKETS,
+    contexts: &TOML_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 17. JSON
+// ---------------------------------------------------------------------------
+
+static CAP_JSON_KEY: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Property,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Punctuation,
+    },
+];
+
+static JSON_MAIN_RULES: [RuleSpec; 8] = [
+    RuleSpec::simple(r"//.*", HighlightKind::Comment),
+    RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
+    RuleSpec::captures(r#"("(?:\\.|[^"\\])*")\s*(:)"#, &CAP_JSON_KEY),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::simple(r"\b(?:true|false|null)\b", HighlightKind::Constant),
+    RuleSpec::simple(
+        r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::simple(r"[\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(r"[,:]", HighlightKind::Punctuation),
+];
+
+static JSON_EXTS: [&str; 2] = ["json", "jsonc"];
+static JSON_ALIASES: [&str; 2] = ["json", "jsonc"];
+static JSON_CTXS: [ContextSpec; 3] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &JSON_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "block_comment",
+        default_scope: HighlightKind::Comment,
+        rules: &CSS_BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+];
+
+pub static JSON_SPEC: GrammarSpec = GrammarSpec {
+    name: "JSON",
+    id: "json",
+    extensions: &JSON_EXTS,
+    aliases: &JSON_ALIASES,
+    line_comment: Some("//"),
+    block_comment: Some(("/*", "*/")),
+    brackets: &DATA_BRACKETS,
+    contexts: &JSON_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 18. YAML
+// ---------------------------------------------------------------------------
+
+static CAP_YAML_KEY: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Property,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Punctuation,
+    },
+];
+
+static YAML_MAIN_RULES: [RuleSpec; 11] = [
+    RuleSpec::simple(r"#.*", HighlightKind::Comment),
+    RuleSpec::simple(r"^(?:---|\.\.\.)\s*$", HighlightKind::Punctuation),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::simple(r"[&*][a-zA-Z0-9_-]+", HighlightKind::Label),
+    RuleSpec::simple(r"!!?[a-zA-Z0-9_/:.-]+", HighlightKind::Type),
+    RuleSpec::captures(r"(?:^|\s)([a-zA-Z0-9_.-]+)(:)(?:\s|$)", &CAP_YAML_KEY),
+    RuleSpec::simple(
+        r"\b(?:true|false|null|yes|no|on|off|~)\b",
+        HighlightKind::Constant,
+    ),
+    RuleSpec::simple(
+        r"\b(?:0x[0-9a-fA-F]+|0o[0-7]+|[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::simple(r"[\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(r"[,:|>-]", HighlightKind::Punctuation),
+];
+
+static YAML_EXTS: [&str; 2] = ["yaml", "yml"];
+static YAML_ALIASES: [&str; 2] = ["yaml", "yml"];
+static YAML_CTXS: [ContextSpec; 3] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &YAML_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+];
+
+pub static YAML_SPEC: GrammarSpec = GrammarSpec {
+    name: "YAML",
+    id: "yaml",
+    extensions: &YAML_EXTS,
+    aliases: &YAML_ALIASES,
+    line_comment: Some("#"),
+    block_comment: None,
+    brackets: &DATA_BRACKETS,
+    contexts: &YAML_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 19. CSS
+// ---------------------------------------------------------------------------
+
+static CAP_CSS_PROP: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Property,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Punctuation,
+    },
+];
+
+static CAP_CSS_CALL: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Function,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Bracket,
+    },
+];
+
+static CSS_MAIN_RULES: [RuleSpec; 15] = [
+    RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
+    RuleSpec::simple(r"//.*", HighlightKind::Comment),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::simple(r"@[a-zA-Z_-][a-zA-Z0-9_-]*", HighlightKind::Keyword),
+    RuleSpec::simple(r"!important\b", HighlightKind::Keyword),
+    RuleSpec::simple(r"#[0-9a-fA-F]{3,8}\b", HighlightKind::Constant),
+    RuleSpec::captures(
+        r"(--?[a-zA-Z][a-zA-Z0-9_-]*|[a-zA-Z][a-zA-Z0-9_-]*)\s*(:)",
+        &CAP_CSS_PROP,
+    ),
+    RuleSpec::captures(r"\b([a-zA-Z_-][a-zA-Z0-9_-]*)(\()", &CAP_CSS_CALL),
+    RuleSpec::simple(
+        r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:px|em|rem|%|vh|vw|vmin|vmax|ch|ex|cm|mm|in|pt|pc|deg|rad|grad|turn|s|ms|fr)?\b",
+        HighlightKind::Number,
+    ),
+    RuleSpec::simple(r"\.[a-zA-Z_-][a-zA-Z0-9_-]*", HighlightKind::Type),
+    RuleSpec::simple(r"#[a-zA-Z_-][a-zA-Z0-9_-]*", HighlightKind::Label),
+    RuleSpec::simple(r"::?[a-zA-Z_-][a-zA-Z0-9_-]*", HighlightKind::Attribute),
+    RuleSpec::simple(r"[()\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::simple(r"[,;:.>+~*=]", HighlightKind::Punctuation),
+];
+
+static CSS_EXTS: [&str; 2] = ["css", "scss"];
+static CSS_ALIASES: [&str; 2] = ["css", "scss"];
+static CSS_CTXS: [ContextSpec; 4] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &CSS_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "block_comment",
+        default_scope: HighlightKind::Comment,
+        rules: &CSS_BLOCK_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+];
+
+pub static CSS_SPEC: GrammarSpec = GrammarSpec {
+    name: "CSS",
+    id: "css",
+    extensions: &CSS_EXTS,
+    aliases: &CSS_ALIASES,
+    line_comment: None,
+    block_comment: Some(("/*", "*/")),
+    brackets: &STD_BRACKETS,
+    contexts: &CSS_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 20. HTML (with embedded JavaScript & CSS!)
+// ---------------------------------------------------------------------------
+
+static CAP_HTML_EMBED_OPEN: [CaptureScopeSpec; 4] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Punctuation,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Tag,
+    },
+    CaptureScopeSpec {
+        group: 3,
+        kind: HighlightKind::Attribute,
+    },
+    CaptureScopeSpec {
+        group: 4,
+        kind: HighlightKind::Punctuation,
+    },
+];
+
+static CAP_HTML_TAG: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Punctuation,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Tag,
+    },
+];
+
+static CAP_HTML_ATTR: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Attribute,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Operator,
+    },
+];
+
+static HTML_MAIN_RULES: [RuleSpec; 6] = [
+    RuleSpec::push(r"<!--", HighlightKind::Comment, "comment"),
+    RuleSpec::simple(r"<!DOCTYPE[^>]*>", HighlightKind::Attribute),
+    RuleSpec {
+        pattern: r"(?i)(<)(script)\b([^>]*)(>)",
+        scope: None,
+        captures: &CAP_HTML_EMBED_OPEN,
+        action: ActionSpec::None,
+        capture_end: None,
+        embed: EmbedSpec::Static {
+            language: "javascript",
+            end_pattern: r"(?i)</script\s*>",
+            end_scope: HighlightKind::Tag,
+        },
+        symbol: None,
+    },
+    RuleSpec {
+        pattern: r"(?i)(<)(style)\b([^>]*)(>)",
+        scope: None,
+        captures: &CAP_HTML_EMBED_OPEN,
+        action: ActionSpec::None,
+        capture_end: None,
+        embed: EmbedSpec::Static {
+            language: "css",
+            end_pattern: r"(?i)</style\s*>",
+            end_scope: HighlightKind::Tag,
+        },
+        symbol: None,
+    },
+    RuleSpec {
+        pattern: r"(</?)([a-zA-Z][a-zA-Z0-9_:-]*)",
+        scope: None,
+        captures: &CAP_HTML_TAG,
+        action: ActionSpec::Push("tag"),
+        capture_end: None,
+        embed: EmbedSpec::None,
+        symbol: None,
+    },
+    RuleSpec::simple(
+        r"&(?:[a-zA-Z]+|#[0-9]+|#x[0-9a-fA-F]+);",
+        HighlightKind::Escape,
+    ),
+];
+
+static HTML_COMMENT_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"-->", HighlightKind::Comment)];
+
+static HTML_TAG_RULES: [RuleSpec; 5] = [
+    RuleSpec::pop(r"/?>", HighlightKind::Punctuation),
+    RuleSpec::captures(r"([a-zA-Z_:@][a-zA-Z0-9_.:-]*)\s*(=)", &CAP_HTML_ATTR),
+    RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
+    RuleSpec::push(r"'", HighlightKind::String, "sq_string"),
+    RuleSpec::simple(r"[a-zA-Z_:@][a-zA-Z0-9_.:-]*", HighlightKind::Attribute),
+];
+
+static HTML_EXTS: [&str; 4] = ["html", "htm", "xml", "svg"];
+static HTML_ALIASES: [&str; 4] = ["html", "htm", "xml", "svg"];
+static HTML_CTXS: [ContextSpec; 5] = [
+    ContextSpec {
+        name: "main",
+        default_scope: HighlightKind::Plain,
+        rules: &HTML_MAIN_RULES,
+    },
+    ContextSpec {
+        name: "comment",
+        default_scope: HighlightKind::Comment,
+        rules: &HTML_COMMENT_RULES,
+    },
+    ContextSpec {
+        name: "tag",
+        default_scope: HighlightKind::Plain,
+        rules: &HTML_TAG_RULES,
+    },
+    ContextSpec {
+        name: "dq_string",
+        default_scope: HighlightKind::String,
+        rules: &DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "sq_string",
+        default_scope: HighlightKind::String,
+        rules: &SQ_STRING_RULES,
+    },
+];
+
+pub static HTML_SPEC: GrammarSpec = GrammarSpec {
+    name: "HTML",
+    id: "html",
+    extensions: &HTML_EXTS,
+    aliases: &HTML_ALIASES,
+    line_comment: None,
+    block_comment: Some(("<!--", "-->")),
+    brackets: &HTML_BRACKETS,
+    contexts: &HTML_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 21. Markdown (with dynamic fenced code block language injection!)
+// ---------------------------------------------------------------------------
+
+static CAP_MD_FENCE: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Code,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Label,
+    },
+];
+
+static CAP_MD_HEADING: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Heading,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Heading,
+    },
+];
+
+static CAP_MD_LINK: [CaptureScopeSpec; 2] = [
+    CaptureScopeSpec {
+        group: 1,
+        kind: HighlightKind::Link,
+    },
+    CaptureScopeSpec {
+        group: 2,
+        kind: HighlightKind::Link,
+    },
+];
+
+static MD_MAIN_RULES: [RuleSpec; 10] = [
+    RuleSpec {
+        pattern: r"^\s*(```+|~~~+)\s*([a-zA-Z0-9_+.#-]*)",
+        scope: Some(HighlightKind::Code),
+        captures: &CAP_MD_FENCE,
+        action: ActionSpec::None,
+        capture_end: None,
+        embed: EmbedSpec::Dynamic {
+            capture_group: 2,
+            end_pattern: r"^\s*(?:```+|~~~+)\s*$",
+            end_scope: HighlightKind::Code,
+        },
+        symbol: None,
+    },
+    RuleSpec {
+        pattern: r"^(#{1,6})\s+(.+)",
+        scope: Some(HighlightKind::Heading),
+        captures: &CAP_MD_HEADING,
+        action: ActionSpec::None,
+        capture_end: None,
+        embed: EmbedSpec::None,
+        symbol: Some(SymbolSpec {
+            capture: 2,
+            kind: SymbolKind::Heading,
+        }),
+    },
+    RuleSpec::simple(r"^\s*(?:---+|\*\*\*+|___+)\s*$", HighlightKind::Punctuation),
+    RuleSpec::simple(r"^\s*>.*", HighlightKind::Comment),
+    RuleSpec::simple(r"^\s*(?:[-*+]|[0-9]+\.)\s+", HighlightKind::Punctuation),
+    RuleSpec::simple(r"`[^`]+`", HighlightKind::Code),
+    RuleSpec::captures(r"(!?\[[^\]]*\])(\([^)]+\))", &CAP_MD_LINK),
+    RuleSpec::simple(r"\*\*[^*]+\*\*|__[^_]+__", HighlightKind::Strong),
+    RuleSpec::simple(r"\*[^*\s][^*]*\*|_[^_\s][^_]*_", HighlightKind::Emphasis),
+    RuleSpec::simple(r"https?://[^\s)>]+", HighlightKind::Link),
+];
+
+static MD_EXTS: [&str; 3] = ["md", "markdown", "mdx"];
+static MD_ALIASES: [&str; 3] = ["markdown", "md", "mdx"];
+static MD_CTXS: [ContextSpec; 1] = [ContextSpec {
+    name: "main",
+    default_scope: HighlightKind::Plain,
+    rules: &MD_MAIN_RULES,
+}];
+
+pub static MARKDOWN_SPEC: GrammarSpec = GrammarSpec {
+    name: "Markdown",
+    id: "markdown",
+    extensions: &MD_EXTS,
+    aliases: &MD_ALIASES,
+    line_comment: None,
+    block_comment: Some(("<!--", "-->")),
+    brackets: &STD_BRACKETS,
+    contexts: &MD_CTXS,
+};
+
+// ---------------------------------------------------------------------------
+// 22. Diff / Patch
+// ---------------------------------------------------------------------------
+
+static DIFF_MAIN_RULES: [RuleSpec; 5] = [
+    RuleSpec::simple(
+        r"^(?:diff\s+--git|index\s+|new file|deleted file|old mode|new mode|rename from|rename to).*",
+        HighlightKind::Attribute,
+    ),
+    RuleSpec::simple(r"^(?:\+\+\+|---)\s+.*", HighlightKind::Heading),
+    RuleSpec::simple(r"^@@[^@]*@@.*", HighlightKind::Label),
+    RuleSpec::simple(r"^\+.*", HighlightKind::DiffAdd),
+    RuleSpec::simple(r"^-.*", HighlightKind::DiffDelete),
+];
+
+static DIFF_EXTS: [&str; 2] = ["diff", "patch"];
+static DIFF_ALIASES: [&str; 2] = ["diff", "patch"];
+static DIFF_CTXS: [ContextSpec; 1] = [ContextSpec {
+    name: "main",
+    default_scope: HighlightKind::Plain,
+    rules: &DIFF_MAIN_RULES,
+}];
+
+pub static DIFF_SPEC: GrammarSpec = GrammarSpec {
+    name: "Diff",
+    id: "diff",
+    extensions: &DIFF_EXTS,
+    aliases: &DIFF_ALIASES,
+    line_comment: None,
+    block_comment: None,
+    brackets: &STD_BRACKETS,
+    contexts: &DIFF_CTXS,
+};

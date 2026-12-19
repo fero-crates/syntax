@@ -1,0 +1,40 @@
+//! Built-in language grammar specifications (22 core languages).
+//!
+//! Every built-in grammar is stored as a static [`GrammarSpec`] with zero
+//! startup TOML parsing and lazy per-language regex compilation on first use.
+
+mod markup;
+mod scripting;
+mod systems;
+
+use crate::grammar::GrammarSpec;
+
+static ALL_SPECS: [&'static GrammarSpec; 22] = [
+    &systems::FERO_SPEC,
+    &systems::RUST_SPEC,
+    &markup::TOML_SPEC,
+    &markup::JSON_SPEC,
+    &scripting::PYTHON_SPEC,
+    &scripting::JAVASCRIPT_SPEC,
+    &scripting::TYPESCRIPT_SPEC,
+    &systems::GO_SPEC,
+    &systems::C_SPEC,
+    &systems::CPP_SPEC,
+    &scripting::BASH_SPEC,
+    &markup::CSS_SPEC,
+    &markup::HTML_SPEC,
+    &markup::YAML_SPEC,
+    &systems::JAVA_SPEC,
+    &systems::CSHARP_SPEC,
+    &scripting::RUBY_SPEC,
+    &scripting::PHP_SPEC,
+    &systems::SWIFT_SPEC,
+    &scripting::SQL_SPEC,
+    &markup::MARKDOWN_SPEC,
+    &markup::DIFF_SPEC,
+];
+
+/// Returns all 22 built-in static grammar specifications.
+pub fn all_builtin_specs() -> &'static [&'static GrammarSpec] {
+    &ALL_SPECS
+}

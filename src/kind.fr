@@ -1,0 +1,348 @@
+//! Unified semantic highlight kinds, tokens, and symbol outline types.
+
+use std::fmt;
+
+/// Unified semantic syntax highlight category.
+///
+/// Matches Obelus's `SyntaxKind` taxonomy so themes, editors, documentation
+/// renderers, and CLI tools share one consistent set of semantic scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HighlightKind {
+    Plain,
+    Comment,
+    DocComment,
+    String,
+    Escape,
+    Number,
+    Keyword,
+    KeywordControl,
+    Type,
+    Function,
+    Method,
+    Variable,
+    Parameter,
+    Property,
+    Constant,
+    Macro,
+    Attribute,
+    Operator,
+    Punctuation,
+    Bracket,
+    Tag,
+    Label,
+    Namespace,
+    Heading,
+    Emphasis,
+    Strong,
+    Link,
+    Code,
+    DiffAdd,
+    DiffDelete,
+}
+
+impl Default for HighlightKind {
+    fn default() -> HighlightKind {
+        HighlightKind::Plain
+    }
+}
+
+impl HighlightKind {
+    /// Parses a scope name (such as `"keyword"`, `"doc_comment"`, or
+    /// `"keyword.control"`) into a [`HighlightKind`].
+    ///
+    /// Returns `None` for unknown scope names.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use syntax::HighlightKind;
+    ///
+    /// assert_eq!(HighlightKind::from_scope("doc_comment"), Some(HighlightKind::DocComment));
+    /// assert_eq!(HighlightKind::from_scope("keyword_control"), Some(HighlightKind::KeywordControl));
+    /// assert_eq!(HighlightKind::from_scope("unknown_scope"), None);
+    /// ```
+    pub fn from_scope(name: &str) -> Option<HighlightKind> {
+        match name {
+            "plain" => Some(HighlightKind::Plain),
+            "comment" => Some(HighlightKind::Comment),
+            "doc_comment" | "comment.doc" => Some(HighlightKind::DocComment),
+            "string" => Some(HighlightKind::String),
+            "escape" | "constant.escape" => Some(HighlightKind::Escape),
+            "number" | "constant.numeric" => Some(HighlightKind::Number),
+            "keyword" => Some(HighlightKind::Keyword),
+            "keyword_control" | "keyword.control" => Some(HighlightKind::KeywordControl),
+            "type" => Some(HighlightKind::Type),
+            "function" => Some(HighlightKind::Function),
+            "method" => Some(HighlightKind::Method),
+            "variable" => Some(HighlightKind::Variable),
+            "parameter" => Some(HighlightKind::Parameter),
+            "property" => Some(HighlightKind::Property),
+            "constant" => Some(HighlightKind::Constant),
+            "macro" => Some(HighlightKind::Macro),
+            "attribute" => Some(HighlightKind::Attribute),
+            "operator" => Some(HighlightKind::Operator),
+            "punctuation" => Some(HighlightKind::Punctuation),
+            "bracket" => Some(HighlightKind::Bracket),
+            "tag" => Some(HighlightKind::Tag),
+            "label" => Some(HighlightKind::Label),
+            "namespace" => Some(HighlightKind::Namespace),
+            "heading" | "markup.heading" => Some(HighlightKind::Heading),
+            "emphasis" | "markup.italic" => Some(HighlightKind::Emphasis),
+            "strong" | "markup.bold" => Some(HighlightKind::Strong),
+            "link" | "markup.link" => Some(HighlightKind::Link),
+            "code" | "markup.raw" => Some(HighlightKind::Code),
+            "diff_add" | "diff.add" | "markup.inserted" => Some(HighlightKind::DiffAdd),
+            "diff_delete" | "diff.delete" | "markup.deleted" => Some(HighlightKind::DiffDelete),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical snake_case scope name for this highlight kind.
+    ///
+    /// Round-trips with [`HighlightKind::from_scope`].
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HighlightKind::Plain => "plain",
+            HighlightKind::Comment => "comment",
+            HighlightKind::DocComment => "doc_comment",
+            HighlightKind::String => "string",
+            HighlightKind::Escape => "escape",
+            HighlightKind::Number => "number",
+            HighlightKind::Keyword => "keyword",
+            HighlightKind::KeywordControl => "keyword_control",
+            HighlightKind::Type => "type",
+            HighlightKind::Function => "function",
+            HighlightKind::Method => "method",
+            HighlightKind::Variable => "variable",
+            HighlightKind::Parameter => "parameter",
+            HighlightKind::Property => "property",
+            HighlightKind::Constant => "constant",
+            HighlightKind::Macro => "macro",
+            HighlightKind::Attribute => "attribute",
+            HighlightKind::Operator => "operator",
+            HighlightKind::Punctuation => "punctuation",
+            HighlightKind::Bracket => "bracket",
+            HighlightKind::Tag => "tag",
+            HighlightKind::Label => "label",
+            HighlightKind::Namespace => "namespace",
+            HighlightKind::Heading => "heading",
+            HighlightKind::Emphasis => "emphasis",
+            HighlightKind::Strong => "strong",
+            HighlightKind::Link => "link",
+            HighlightKind::Code => "code",
+            HighlightKind::DiffAdd => "diff_add",
+            HighlightKind::DiffDelete => "diff_delete",
+        }
+    }
+
+    /// Returns the Rust/Fero variant identifier (e.g. `"KeywordControl"`),
+    /// used by compile-time macro code generation.
+    pub(crate) fn variant_name(self) -> &'static str {
+        match self {
+            HighlightKind::Plain => "Plain",
+            HighlightKind::Comment => "Comment",
+            HighlightKind::DocComment => "DocComment",
+            HighlightKind::String => "String",
+            HighlightKind::Escape => "Escape",
+            HighlightKind::Number => "Number",
+            HighlightKind::Keyword => "Keyword",
+            HighlightKind::KeywordControl => "KeywordControl",
+            HighlightKind::Type => "Type",
+            HighlightKind::Function => "Function",
+            HighlightKind::Method => "Method",
+            HighlightKind::Variable => "Variable",
+            HighlightKind::Parameter => "Parameter",
+            HighlightKind::Property => "Property",
+            HighlightKind::Constant => "Constant",
+            HighlightKind::Macro => "Macro",
+            HighlightKind::Attribute => "Attribute",
+            HighlightKind::Operator => "Operator",
+            HighlightKind::Punctuation => "Punctuation",
+            HighlightKind::Bracket => "Bracket",
+            HighlightKind::Tag => "Tag",
+            HighlightKind::Label => "Label",
+            HighlightKind::Namespace => "Namespace",
+            HighlightKind::Heading => "Heading",
+            HighlightKind::Emphasis => "Emphasis",
+            HighlightKind::Strong => "Strong",
+            HighlightKind::Link => "Link",
+            HighlightKind::Code => "Code",
+            HighlightKind::DiffAdd => "DiffAdd",
+            HighlightKind::DiffDelete => "DiffDelete",
+        }
+    }
+
+    /// Returns `true` if this token belongs to a comment or string literal
+    /// (including doc comments and string escape sequences).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use syntax::HighlightKind;
+    ///
+    /// assert!(HighlightKind::Comment.is_comment_or_string());
+    /// assert!(HighlightKind::DocComment.is_comment_or_string());
+    /// assert!(HighlightKind::String.is_comment_or_string());
+    /// assert!(HighlightKind::Escape.is_comment_or_string());
+    /// assert!(!HighlightKind::Keyword.is_comment_or_string());
+    /// ```
+    pub fn is_comment_or_string(self) -> bool {
+        matches!(
+            self,
+            HighlightKind::Comment
+                | HighlightKind::DocComment
+                | HighlightKind::String
+                | HighlightKind::Escape
+        )
+    }
+
+    /// Returns `true` if this token kind can represent an identifier or name
+    /// (suitable for go-to-definition, rename, and `is_name_at` queries).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use syntax::HighlightKind;
+    ///
+    /// assert!(HighlightKind::Plain.is_name());
+    /// assert!(HighlightKind::Function.is_name());
+    /// assert!(HighlightKind::Type.is_name());
+    /// assert!(!HighlightKind::Keyword.is_name());
+    /// assert!(!HighlightKind::Comment.is_name());
+    /// assert!(!HighlightKind::String.is_name());
+    /// ```
+    pub fn is_name(self) -> bool {
+        matches!(
+            self,
+            HighlightKind::Plain
+                | HighlightKind::Variable
+                | HighlightKind::Parameter
+                | HighlightKind::Property
+                | HighlightKind::Function
+                | HighlightKind::Method
+                | HighlightKind::Type
+                | HighlightKind::Constant
+                | HighlightKind::Namespace
+                | HighlightKind::Macro
+                | HighlightKind::Tag
+                | HighlightKind::Label
+        )
+    }
+}
+
+impl fmt::Display for HighlightKind {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A highlighted byte span within a single source line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token {
+    /// Inclusive start byte offset within the line.
+    pub start: usize,
+    /// Exclusive end byte offset within the line.
+    pub end: usize,
+    /// Semantic highlight kind for `line[start..end]`.
+    pub kind: HighlightKind,
+}
+
+impl Token {
+    /// Creates a new [`Token`].
+    pub const fn new(start: usize, end: usize, kind: HighlightKind) -> Token {
+        Token { start, end, kind }
+    }
+
+    /// Returns the length of this token in bytes.
+    pub const fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    /// Returns `true` if this token covers zero bytes.
+    pub const fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    /// Returns the text slice of `line` covered by this token.
+    pub fn slice<'a>(&self, line: &'a str) -> &'a str {
+        &line[self.start..self.end]
+    }
+}
+
+/// Semantic category of an outline symbol extracted by a grammar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SymbolKind {
+    Function,
+    Type,
+    Struct,
+    Enum,
+    Trait,
+    Module,
+    Constant,
+    Heading,
+}
+
+impl SymbolKind {
+    /// Parses a symbol kind name from a grammar's `symbol.kind` field.
+    pub fn from_name(name: &str) -> Option<SymbolKind> {
+        match name {
+            "function" | "method" => Some(SymbolKind::Function),
+            "type" | "class" | "interface" => Some(SymbolKind::Type),
+            "struct" => Some(SymbolKind::Struct),
+            "enum" => Some(SymbolKind::Enum),
+            "trait" => Some(SymbolKind::Trait),
+            "module" | "namespace" => Some(SymbolKind::Module),
+            "constant" => Some(SymbolKind::Constant),
+            "heading" => Some(SymbolKind::Heading),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase string for this symbol kind.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SymbolKind::Function => "function",
+            SymbolKind::Type => "type",
+            SymbolKind::Struct => "struct",
+            SymbolKind::Enum => "enum",
+            SymbolKind::Trait => "trait",
+            SymbolKind::Module => "module",
+            SymbolKind::Constant => "constant",
+            SymbolKind::Heading => "heading",
+        }
+    }
+
+    pub(crate) fn variant_name(self) -> &'static str {
+        match self {
+            SymbolKind::Function => "Function",
+            SymbolKind::Type => "Type",
+            SymbolKind::Struct => "Struct",
+            SymbolKind::Enum => "Enum",
+            SymbolKind::Trait => "Trait",
+            SymbolKind::Module => "Module",
+            SymbolKind::Constant => "Constant",
+            SymbolKind::Heading => "Heading",
+        }
+    }
+}
+
+impl fmt::Display for SymbolKind {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A symbol discovered by lexical outline extraction (`outline`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    /// Extracted symbol name (for example, a function name or heading text).
+    pub name: String,
+    /// Semantic kind of the symbol.
+    pub kind: SymbolKind,
+    /// 0-based line index where the symbol appears.
+    pub line: usize,
+    /// 0-based inclusive start byte offset within `line`.
+    pub column: usize,
+    /// 0-based exclusive end byte offset within `line`.
+    pub end_column: usize,
+}

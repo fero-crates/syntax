@@ -1,0 +1,688 @@
+use std::{
+    env,
+    fs,
+    path::Path,
+};
+
+use syntax::{
+    DocumentHighlight, Grammar, HighlightKind, Highlighter, LineState, StaticGrammar, SymbolKind,
+    Syntax, SyntaxError, SyntaxSet, brackets_around, is_name_at, match_bracket,
+};
+
+// ---------------------------------------------------------------------------
+// Compile-time #[derive(Syntax)] definitions (path + inline source)
+// ---------------------------------------------------------------------------
+
+#[derive(Syntax)]
+#[syntax(path = "grammars/mini.toml")]
+struct MiniLang;
+
+#[derive(Syntax)]
+#[syntax(
+    source = r##"
+name = "InlineScript"
+id = "inlinescript"
+extensions = ["inl"]
+aliases = ["inline"]
+line_comment = "#"
+
+[contexts.main]
+rules = [
+  { match = "#.*", scope = "comment" },
+  { match = "\\b(def)\\s+([a-zA-Z_][a-zA-Z0-9_]*)", captures = { 1 = "keyword", 2 = "function" }, symbol = { capture = 2, kind = "function" } },
+  { match = "\\b(if|else|return)\\b", scope = "keyword_control" },
+  { match = "\"(?:\\\\.|[^\"\\\\])*\"", scope = "string" },
+  { match = "\\b[0-9]+\\b", scope = "number" },
+]
+"##
+)]
+struct InlineScript;
+
+fn token_kinds_for<'a>(line: &'a str, tokens: &[syntax::Token]) -> Vec<(&'a str, HighlightKind)> {
+    tokens.iter().map(|t| (t.slice(line), t.kind)).collect()
+}
+
+fn has_token(line: &str, tokens: &[syntax::Token], text: &str, kind: HighlightKind) -> bool {
+    tokens
+        .iter()
+        .any(|t| t.kind == kind && t.slice(line).contains(text))
+}
+
+#[test]
+fn derive_syntax_from_path_is_lazy_and_preparsed() {
+    let g = MiniLang::grammar();
+    assert_eq!(g.name(), "MiniLang");
+    assert_eq!(g.id(), "minilang");
+    assert_eq!(g.extensions(), vec!["mini", "mlg"]);
+    assert_eq!(g.aliases(), vec!["mini", "minilang"]);
+    assert_eq!(g.line_comment(), Some("//"));
+    assert_eq!(g.block_comment(), Some(("/*", "*/")));
+    // Zero regex compilation until first highlight!
+    assert!(!g.is_compiled());
+
+    let spec = <MiniLang as StaticGrammar>::spec();
+    assert_eq!(spec.id, "minilang");
+
+    let hl = Highlighter::new(&g);
+    let (toks, st) = hl.highlight_line(&LineState::root(), "pub fn greet() { return 42 }");
+    assert!(g.is_compiled());
+    assert!(st.is_root());
+    assert!(has_token("pub fn greet() { return 42 }", &toks, "pub", HighlightKind::Keyword));
+    assert!(has_token("pub fn greet() { return 42 }", &toks, "fn", HighlightKind::Keyword));
+    assert!(has_token("pub fn greet() { return 42 }", &toks, "greet", HighlightKind::Function));
+    assert!(has_token("pub fn greet() { return 42 }", &toks, "return", HighlightKind::KeywordControl));
+    assert!(has_token("pub fn greet() { return 42 }", &toks, "42", HighlightKind::Number));
+
+    // Dynamic raw string capture_end inside derived grammar
+    let (_, st1) = hl.highlight_line(&LineState::root(), "let s = r##\"hello \"# still");
+    assert!(!st1.is_root());
+    let (toks2, st2) = hl.highlight_line(&st1, "world\"## + 7");
+    assert!(st2.is_root());
+    assert!(has_token("world\"## + 7", &toks2, "world\"##", HighlightKind::String));
+    assert!(has_token("world\"## + 7", &toks2, "7", HighlightKind::Number));
+
+    // Outline extraction on derived grammar
+    let syms = g.outline("struct Point {}\nfn compute() {}\n");
+    assert_eq!(syms.len(), 2);
+    assert_eq!(syms[0].name, "Point");
+    assert_eq!(syms[0].kind, SymbolKind::Struct);
+    assert_eq!(syms[1].name, "compute");
+    assert_eq!(syms[1].kind, SymbolKind::Function);
+}
+
+#[test]
+fn derive_syntax_from_inline_source() {
+    let g = InlineScript::grammar();
+    assert_eq!(g.name(), "InlineScript");
+    assert_eq!(g.id(), "inlinescript");
+    assert!(!g.is_compiled());
+
+    let hl = Highlighter::new(&g);
+    let line = "def calc # compute 123";
+    let (toks, _) = hl.highlight_line(&LineState::root(), line);
+    assert!(has_token(line, &toks, "def", HighlightKind::Keyword));
+    assert!(has_token(line, &toks, "calc", HighlightKind::Function));
+    assert!(has_token(line, &toks, "# compute 123", HighlightKind::Comment));
+
+    let syms = g.outline("def alpha\ndef beta\n");
+    assert_eq!(syms.len(), 2);
+    assert_eq!(syms[0].name, "alpha");
+    assert_eq!(syms[1].name, "beta");
+}
+
+#[test]
+fn runtime_from_toml_validation_and_errors() {
+    // Malformed TOML
+    assert!(matches!(Grammar::from_toml("not = [valid"), Err(SyntaxError::Toml(_))));
+
+    // Missing main context
+    let no_main = r#"
+name = "Bad"
+id = "bad"
+[contexts.other]
+rules = []
+"#;
+    assert!(matches!(
+        Grammar::from_toml(no_main),
+        Err(SyntaxError::InvalidGrammar(_))
+    ));
+
+    // Unknown scope
+    let bad_scope = r#"
+name = "BadScope"
+id = "badscope"
+[contexts.main]
+rules = [{ match = "foo", scope = "definitely_not_a_scope" }]
+"#;
+    assert!(matches!(
+        Grammar::from_toml(bad_scope),
+        Err(SyntaxError::InvalidGrammar(_))
+    ));
+
+    // Unknown push target
+    let bad_push = r#"
+name = "BadPush"
+id = "badpush"
+[contexts.main]
+rules = [{ match = "/\\*", scope = "comment", push = "missing_ctx" }]
+"#;
+    assert!(matches!(
+        Grammar::from_toml(bad_push),
+        Err(SyntaxError::InvalidGrammar(_))
+    ));
+
+    // Invalid regex
+    let bad_regex = r#"
+name = "BadRegex"
+id = "badregex"
+[contexts.main]
+rules = [{ match = "(unclosed", scope = "comment" }]
+"#;
+    assert!(matches!(
+        Grammar::from_toml(bad_regex),
+        Err(SyntaxError::InvalidRegex { .. })
+    ));
+
+    // Embed without embed_end
+    let bad_embed = r#"
+name = "BadEmbed"
+id = "badembed"
+[contexts.main]
+rules = [{ match = "<script>", embed = "javascript" }]
+"#;
+    assert!(matches!(
+        Grammar::from_toml(bad_embed),
+        Err(SyntaxError::InvalidGrammar(_))
+    ));
+}
+
+#[test]
+fn syntax_set_load_dir_adds_and_overrides() {
+    let mut set = SyntaxSet::builtin();
+    let initial_count = set.len();
+    assert!(initial_count >= 22);
+
+    // Prepare a temp directory with one new grammar + one override of `json`.
+    let tmp = env::temp_dir().join("fero_syntax_load_dir_test");
+    let _ = fs::remove_dir_all(tmp.as_path());
+    fs::create_dir_all(tmp.as_path()).unwrap();
+
+    let custom_toml = r#"
+name = "CustomDSL"
+id = "customdsl"
+extensions = ["cdsl"]
+aliases = ["cdsl"]
+[contexts.main]
+rules = [
+  { match = "\\b(rule|emit)\\b", scope = "keyword" },
+  { match = "\\b[0-9]+\\b", scope = "number" },
+]
+"#;
+    let override_json = r#"
+name = "CustomJSON"
+id = "json"
+extensions = ["json", "jcustom"]
+aliases = ["json"]
+[contexts.main]
+rules = [
+  { match = "\\b(true|false|null)\\b", scope = "keyword" },
+]
+"#;
+
+    fs::write(tmp.join("01_custom.toml").as_path(), custom_toml).unwrap();
+    fs::write(tmp.join("02_json_override.toml").as_path(), override_json).unwrap();
+    fs::write(tmp.join("ignored.txt").as_path(), "not a grammar").unwrap();
+
+    let loaded = set.load_dir(tmp.as_path()).unwrap();
+    assert_eq!(loaded, 2);
+    // 1 added (`customdsl`), 1 overridden (`json`) -> total count increases by 1.
+    assert_eq!(set.len(), initial_count + 1);
+
+    let cdsl = set.find_by_extension("cdsl").unwrap();
+    assert_eq!(cdsl.name(), "CustomDSL");
+    assert_eq!(
+        set.find_by_path(Path::new("dir/example.cdsl")).unwrap().id(),
+        "customdsl"
+    );
+
+    // Overridden `json` grammar now uses `CustomJSON` and serves `.jcustom` too!
+    let json = set.find_by_name("json").unwrap();
+    assert_eq!(json.name(), "CustomJSON");
+    assert_eq!(set.find_by_extension("jcustom").unwrap().id(), "json");
+    let hl = set.highlighter(json);
+    let (toks, _) = hl.highlight_line(&LineState::root(), "true");
+    assert_eq!(toks[0].kind, HighlightKind::Keyword);
+
+    let _ = fs::remove_dir_all(tmp.as_path());
+}
+
+#[test]
+fn multiline_nested_block_comments_and_raw_strings() {
+    let set = SyntaxSet::builtin();
+    let fero = set.find_by_extension("fr").unwrap();
+    let hl = set.highlighter(fero);
+
+    // Nested block comments
+    let (_, st1) = hl.highlight_line(&LineState::root(), "let a = 1; /* outer");
+    assert_eq!(st1.depth(), 1);
+    let (toks2, st2) = hl.highlight_line(&st1, "still comment /* inner */ still outer");
+    assert_eq!(st2.depth(), 1);
+    assert_eq!(toks2.len(), 1);
+    assert_eq!(toks2[0].kind, HighlightKind::Comment);
+    let (toks3, st3) = hl.highlight_line(&st2, "end */ let b = 2;");
+    assert!(st3.is_root());
+    assert!(has_token("end */ let b = 2;", &toks3, "end */", HighlightKind::Comment));
+    assert!(has_token("end */ let b = 2;", &toks3, "let", HighlightKind::Keyword));
+    assert!(has_token("end */ let b = 2;", &toks3, "2", HighlightKind::Number));
+
+    // Multi-line raw string with dynamic `capture_end` (`r##"..."##`)
+    let l1 = r##"let s = r##"first " line "# not closed"##;
+    let (t1, s1) = hl.highlight_line(&LineState::root(), l1);
+    assert_eq!(s1.depth(), 1);
+    assert!(has_token(l1, &t1, "let", HighlightKind::Keyword));
+    assert!(has_token(l1, &t1, r##"r##"first " line "# not closed"##, HighlightKind::String));
+
+    let l2 = r##"second line "# still string"##;
+    let (t2, s2) = hl.highlight_line(&s1, l2);
+    assert_eq!(s2.depth(), 1);
+    assert_eq!(t2.len(), 1);
+    assert_eq!(t2[0].kind, HighlightKind::String);
+
+    let l3 = r###"end of raw"##; let x = 99;"###;
+    let (t3, s3) = hl.highlight_line(&s2, l3);
+    assert!(s3.is_root());
+    assert!(has_token(l3, &t3, r###"end of raw"##"###, HighlightKind::String));
+    assert!(has_token(l3, &t3, "let", HighlightKind::Keyword));
+    assert!(has_token(l3, &t3, "99", HighlightKind::Number));
+}
+
+#[test]
+fn markdown_fenced_code_block_language_injection() {
+    let set = SyntaxSet::builtin();
+    let md = set.find_by_extension("md").unwrap();
+    let hl = set.highlighter(md);
+
+    let lines = vec![
+        "# Guide",
+        "",
+        "```rust",
+        "pub fn main() {",
+        "    /* unclosed comment inside fence",
+        "```",
+        "Back to **Markdown**",
+        "```fero",
+        "let x = 42;",
+        "```",
+        "```unknownlang",
+        "plain fallback code",
+        "```",
+    ];
+    let doc = DocumentHighlight::new(&hl, lines.as_slice());
+
+    // Line 0: heading
+    assert!(has_token(lines[0], doc.line_tokens(0), "Guide", HighlightKind::Heading));
+    // Line 3: injected Rust code
+    assert!(has_token(lines[3], doc.line_tokens(3), "pub", HighlightKind::Keyword));
+    assert!(has_token(lines[3], doc.line_tokens(3), "fn", HighlightKind::Keyword));
+    assert!(has_token(lines[3], doc.line_tokens(3), "main", HighlightKind::Function));
+    // Line 4: inside Rust block comment (depth 2: rust embed + block_comment)
+    assert!(has_token(
+        lines[4],
+        doc.line_tokens(4),
+        "/* unclosed comment inside fence",
+        HighlightKind::Comment
+    ));
+    assert_eq!(doc.line_state(4).unwrap().depth(), 2);
+    // Line 5: closing fence exits BOTH inner Rust comment AND Rust embed!
+    assert_eq!(doc.line_tokens(5)[0].kind, HighlightKind::Code);
+    assert!(doc.line_state(5).unwrap().is_root());
+    // Line 6: back to Markdown strong text
+    assert!(has_token(lines[6], doc.line_tokens(6), "**Markdown**", HighlightKind::Strong));
+    // Line 8: injected Fero code
+    assert!(has_token(lines[8], doc.line_tokens(8), "let", HighlightKind::Keyword));
+    assert!(has_token(lines[8], doc.line_tokens(8), "42", HighlightKind::Number));
+    // Line 11: unknown fence language falls back to `Code` scope
+    assert_eq!(doc.line_tokens(11)[0].kind, HighlightKind::Code);
+    assert!(doc.line_state(12).unwrap().is_root());
+}
+
+#[test]
+fn html_script_and_style_injection() {
+    let set = SyntaxSet::builtin();
+    let html = set.find_by_extension("html").unwrap();
+    let hl = set.highlighter(html);
+
+    let lines = vec![
+        "<html>",
+        "<style>",
+        "  .box { color: #ff00aa; width: 100px; }",
+        "</style>",
+        "<script>const total = 42;</script>",
+        "<script type=\"module\">",
+        "  function run(x) { return x + 1; }",
+        "</script>",
+        "</html>",
+    ];
+    let doc = DocumentHighlight::new(&hl, lines.as_slice());
+
+    // CSS inside <style>
+    assert!(has_token(lines[2], doc.line_tokens(2), ".box", HighlightKind::Type));
+    assert!(has_token(lines[2], doc.line_tokens(2), "color", HighlightKind::Property));
+    assert!(has_token(lines[2], doc.line_tokens(2), "#ff00aa", HighlightKind::Constant));
+    assert!(has_token(lines[2], doc.line_tokens(2), "100px", HighlightKind::Number));
+    assert!(doc.line_state(3).unwrap().is_root());
+
+    // Inline <script>...</script> on a single line
+    assert!(has_token(lines[4], doc.line_tokens(4), "script", HighlightKind::Tag));
+    assert!(has_token(lines[4], doc.line_tokens(4), "const", HighlightKind::Keyword));
+    assert!(has_token(lines[4], doc.line_tokens(4), "42", HighlightKind::Number));
+    assert!(has_token(lines[4], doc.line_tokens(4), "</script>", HighlightKind::Tag));
+    assert!(doc.line_state(4).unwrap().is_root());
+
+    // Multi-line <script>
+    assert!(has_token(lines[6], doc.line_tokens(6), "function", HighlightKind::Keyword));
+    assert!(has_token(lines[6], doc.line_tokens(6), "run", HighlightKind::Function));
+    assert!(has_token(lines[6], doc.line_tokens(6), "return", HighlightKind::KeywordControl));
+    assert!(doc.line_state(7).unwrap().is_root());
+}
+
+#[test]
+fn incremental_document_highlight_invalidation() {
+    let set = SyntaxSet::builtin();
+    let fero = set.find_by_name("fero").unwrap();
+    let hl = set.highlighter(fero);
+
+    let mut lines = vec![
+        "fn a() {",
+        "    let x = 1;",
+        "    let y = 2;",
+        "    let z = 3;",
+        "}",
+    ];
+    let mut doc = DocumentHighlight::new(&hl, lines.as_slice());
+
+    // Editing line 1 without changing end-of-line state re-highlights ONLY 1 line!
+    lines[1] = "    let x = 100;";
+    let touched = doc.update_line(&hl, lines.as_slice(), 1);
+    assert_eq!(touched, 1);
+    assert!(has_token(lines[1], doc.line_tokens(1), "100", HighlightKind::Number));
+
+    // Opening a block comment on line 1 propagates down to the end of the file (lines 1..5 = 4 lines).
+    lines[1] = "    /* start comment";
+    let touched = doc.update_line(&hl, lines.as_slice(), 1);
+    assert_eq!(touched, 4);
+    assert_eq!(doc.line_tokens(2)[0].kind, HighlightKind::Comment);
+    assert_eq!(doc.line_tokens(3)[0].kind, HighlightKind::Comment);
+
+    // Closing the comment on line 2 restores lines 3 & 4!
+    lines[2] = "    end comment */ let y = 2;";
+    let touched = doc.update_line(&hl, lines.as_slice(), 2);
+    assert_eq!(touched, 3); // lines 2, 3, 4
+    assert!(has_token(lines[3], doc.line_tokens(3), "let", HighlightKind::Keyword));
+
+    // Inserting a line in the middle via `update_range`
+    lines.insert(2, "    // middle");
+    let touched = doc.update_range(&hl, lines.as_slice(), 2, 2, 3);
+    assert!(touched >= 1);
+    assert_eq!(doc.len(), lines.len());
+    assert!(has_token(lines[2], doc.line_tokens(2), "// middle", HighlightKind::Comment));
+}
+
+#[test]
+fn bracket_matching_skips_strings_and_comments() {
+    let set = SyntaxSet::builtin();
+    let fero = set.find_by_extension("fr").unwrap();
+    let hl = set.highlighter(fero);
+
+    let lines = vec![
+        "fn demo(a: i32) {",
+        "    let s = \"} ) ]\"; // } ignored",
+        "    /* { } */",
+        "    let v = [1, (2 + 3)];",
+        "}",
+    ];
+    let doc = DocumentHighlight::new(&hl, lines.as_slice());
+
+    // Forward `{` on line 0 col 16 -> line 4 col 0
+    assert_eq!(match_bracket(lines.as_slice(), &doc, 0, 16), Some((4, 0)));
+    // Backward `}` on line 4 col 0 -> line 0 col 16
+    assert_eq!(match_bracket(lines.as_slice(), &doc, 4, 0), Some((0, 16)));
+
+    // Brackets inside string or comment return None!
+    assert_eq!(match_bracket(lines.as_slice(), &doc, 1, 13), None);
+    assert_eq!(match_bracket(lines.as_slice(), &doc, 1, 24), None);
+    assert_eq!(match_bracket(lines.as_slice(), &doc, 2, 7), None);
+
+    // Nested brackets on line 3: `[` at col 12 -> `]` at col 23; `(` at col 16 -> `)` at col 22
+    assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 12), Some((3, 23)));
+    assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 16), Some((3, 22)));
+    assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 22), Some((3, 16)));
+}
+
+#[test]
+fn brackets_around_finds_innermost_enclosing_pair() {
+    let set = SyntaxSet::builtin();
+    let fero = set.find_by_extension("fr").unwrap();
+    let hl = set.highlighter(fero);
+
+    let lines = vec![
+        "fn outer() {",
+        "    call(bar(1, 2), \"a)b\", baz(3));",
+        "}",
+    ];
+    let doc = DocumentHighlight::new(&hl, lines.as_slice());
+
+    // Inside `bar(1, 2)` at `2` (col 16): encloses `(` at 12 and `)` at 17.
+    assert_eq!(
+        brackets_around(lines.as_slice(), &doc, 1, 16),
+        Some(((1, 12), (1, 17)))
+    );
+
+    // After `bar(1, 2), ` at `"a)b"` (col 20) or `, ` (col 25): encloses `call(` at 8 and `)` at 33!
+    assert_eq!(
+        brackets_around(lines.as_slice(), &doc, 1, 25),
+        Some(((1, 8), (1, 33)))
+    );
+
+    // Before `call` (col 4): encloses `fn outer() { ... }` at (0, 11)..(2, 0).
+    assert_eq!(
+        brackets_around(lines.as_slice(), &doc, 1, 4),
+        Some(((0, 11), (2, 0)))
+    );
+
+    // Before `{` on line 0 (col 0): no enclosing brackets.
+    assert_eq!(brackets_around(lines.as_slice(), &doc, 0, 0), None);
+}
+
+#[test]
+fn is_name_at_distinguishes_identifiers_from_keywords_strings_comments() {
+    let set = SyntaxSet::builtin();
+    let fero = set.find_by_extension("fr").unwrap();
+    let hl = set.highlighter(fero);
+
+    let line = "let count = compute(foo, \"bar\") + 42; // baz";
+    let (toks, _) = hl.highlight_line(&LineState::root(), line);
+
+    // `let` (col 0) is Keyword -> false
+    assert!(!is_name_at(line, &toks, 0));
+    // space (col 3) -> false
+    assert!(!is_name_at(line, &toks, 3));
+    // `count` (col 4) is Plain identifier -> true
+    assert!(is_name_at(line, &toks, 4));
+    // `compute` (col 12) is Function -> true
+    assert!(is_name_at(line, &toks, 12));
+    // `foo` (col 20) is Plain identifier -> true
+    assert!(is_name_at(line, &toks, 20));
+    // `bar` inside string (col 26) -> false
+    assert!(!is_name_at(line, &toks, 26));
+    // `42` (col 34) is Number -> false
+    assert!(!is_name_at(line, &toks, 34));
+    // `baz` inside comment (col 41) -> false
+    assert!(!is_name_at(line, &toks, 41));
+}
+
+#[test]
+fn outline_extracts_symbols_across_languages() {
+    let set = SyntaxSet::builtin();
+
+    // Fero outline
+    let fero = set.find_by_extension("fr").unwrap();
+    let fero_src = r#"
+mod lexer;
+const MAX_LEN: usize = 1024;
+pub struct Token { start: usize }
+pub enum Kind { A, B }
+pub trait Parser {}
+type Span = (usize, usize);
+pub fn parse(input: &str) -> Token { Token { start: 0 } }
+"#;
+    let syms = set.outline(fero, fero_src);
+    let pairs: Vec<(&str, SymbolKind)> = syms.iter().map(|s| (s.name.as_str(), s.kind)).collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("lexer", SymbolKind::Module),
+            ("MAX_LEN", SymbolKind::Constant),
+            ("Token", SymbolKind::Struct),
+            ("Kind", SymbolKind::Enum),
+            ("Parser", SymbolKind::Trait),
+            ("Span", SymbolKind::Type),
+            ("parse", SymbolKind::Function),
+        ]
+    );
+
+    // Markdown outline
+    let md = set.find_by_extension("md").unwrap();
+    let md_src = "# Overview\nSome text\n## Installation\n### Notes\n";
+    let md_syms = set.outline(md, md_src);
+    assert_eq!(md_syms.len(), 3);
+    assert_eq!(md_syms[0].name, "Overview");
+    assert_eq!(md_syms[0].kind, SymbolKind::Heading);
+    assert_eq!(md_syms[1].name, "Installation");
+    assert_eq!(md_syms[2].name, "Notes");
+}
+
+#[test]
+fn max_line_len_cap_guards_huge_minified_lines() {
+    let set = SyntaxSet::builtin();
+    let js = set.find_by_extension("js").unwrap();
+    let hl = set.highlighter(js).with_max_line_len(256);
+
+    let mut huge = String::from("const x = 1; ");
+    while huge.len() < 100_000 {
+        huge.push_str("let y = x + 2; ");
+    }
+    let (toks, st) = hl.highlight_line(&LineState::root(), huge.as_str());
+    assert!(st.is_root());
+    // Tokens still cover the full 100KB line cleanly without panicking or hanging!
+    assert_eq!(toks.first().unwrap().start, 0);
+    assert_eq!(toks.last().unwrap().end, huge.len());
+    assert_eq!(toks[0].kind, HighlightKind::Keyword);
+}
+
+#[test]
+fn all_builtin_languages_smoke_test() {
+    let set = SyntaxSet::builtin();
+    assert_eq!(set.len(), 22);
+
+    // Verify lazy init: none are compiled before first highlight.
+    for g in set.grammars().iter() {
+        assert!(!g.is_compiled(), "grammar `{}` should compile lazily", g.id());
+    }
+
+    let samples: Vec<(&str, &str, &str, HighlightKind)> = vec![
+        ("fero", "fr", "pub fn main() { let x = 42; }", HighlightKind::Keyword),
+        ("rust", "rs", "pub struct Foo { x: usize }", HighlightKind::Keyword),
+        ("toml", "toml", "[package]\nname = \"demo\"\nversion = 1", HighlightKind::Heading),
+        ("json", "json", "{\"enabled\": true, \"count\": 3}", HighlightKind::Property),
+        ("python", "py", "def greet(name):\n    return \"hi\"", HighlightKind::Keyword),
+        ("javascript", "js", "const fn1 = () => { return 42; };", HighlightKind::Keyword),
+        ("typescript", "ts", "interface User { id: number; }", HighlightKind::Keyword),
+        ("go", "go", "package main\nfunc main() { return }", HighlightKind::Keyword),
+        ("c", "c", "#include <stdio.h>\nint main(void) { return 0; }", HighlightKind::Macro),
+        ("cpp", "cpp", "namespace app { class Engine { int x = 1; }; }", HighlightKind::Keyword),
+        ("bash", "sh", "#!/bin/bash\nexport FOO=\"bar\"\nif true; then echo $FOO; fi", HighlightKind::Attribute),
+        ("css", "css", ".btn { color: #fff; margin: 4px; }", HighlightKind::Type),
+        ("html", "html", "<div class=\"hero\">Hello &amp; world</div>", HighlightKind::Tag),
+        ("yaml", "yaml", "name: fero\nenabled: true\ncount: 3", HighlightKind::Property),
+        ("java", "java", "public class App { static int x = 1; }", HighlightKind::Keyword),
+        ("csharp", "cs", "namespace Demo { public class Svc { var x = 1; } }", HighlightKind::Keyword),
+        ("ruby", "rb", "def hello\n  puts :world\nend", HighlightKind::Keyword),
+        ("php", "php", "<?php function run($x) { return $x; } ?>", HighlightKind::Tag),
+        ("swift", "swift", "struct Point { let x: Int = 0 }", HighlightKind::Keyword),
+        ("sql", "sql", "SELECT id, name FROM users WHERE active = TRUE;", HighlightKind::Keyword),
+        ("markdown", "md", "# Title\nSee **bold** and `code`", HighlightKind::Heading),
+        ("diff", "diff", "@@ -1,2 +1,2 @@\n-old\n+new", HighlightKind::DiffAdd),
+    ];
+
+    assert_eq!(samples.len(), 22);
+    for &(id, ext, sample, expected_kind) in samples.iter() {
+        let g = set.find_by_name(id).expect(id);
+        assert_eq!(g.id(), id);
+        assert_eq!(set.find_by_extension(ext).expect(ext).id(), id);
+        let hl = set.highlighter(g);
+        let mut state = LineState::root();
+        let mut found_expected = false;
+        for line in sample.split('\n') {
+            let (toks, next) = hl.highlight_line(&state, line);
+            // Verify tokens are well-formed, ordered, and cover the whole line.
+            let mut cursor = 0usize;
+            for t in toks.iter() {
+                assert_eq!(t.start, cursor);
+                assert!(t.start < t.end);
+                assert!(t.end <= line.len());
+                if t.kind == expected_kind {
+                    found_expected = true;
+                }
+                cursor = t.end;
+            }
+            assert_eq!(cursor, line.len());
+            state = next;
+        }
+        assert!(
+            found_expected,
+            "grammar `{}` did not emit expected kind {:?} for {:?}",
+            id, expected_kind, sample
+        );
+        assert!(g.is_compiled());
+    }
+
+    // Spot-check helper function usage
+    let sample = "let x = 1;";
+    let (toks, _) = set.highlighter(set.find_by_name("fero").unwrap()).highlight_line(&LineState::root(), sample);
+    let pairs = token_kinds_for(sample, &toks);
+    assert_eq!(pairs[0], ("let", HighlightKind::Keyword));
+}
+
+#[test]
+fn set_context_and_multi_pop_transitions() {
+    let toml_src = r#"
+name = "StateDemo"
+id = "statedemo"
+extensions = ["sd"]
+
+[contexts.main]
+rules = [
+  { match = "BEGIN", scope = "keyword", push = "outer" },
+]
+
+[contexts.outer]
+default_scope = "string"
+rules = [
+  { match = "INNER", scope = "keyword", push = "inner" },
+  { match = "SWITCH", scope = "keyword", set = "alt" },
+  { match = "END", scope = "keyword", pop = true },
+]
+
+[contexts.inner]
+default_scope = "comment"
+rules = [
+  { match = "POP2", scope = "keyword", pop = 2 },
+]
+
+[contexts.alt]
+default_scope = "number"
+rules = [
+  { match = "DONE", scope = "keyword", pop = true },
+]
+"#;
+    let g = Grammar::from_toml(toml_src).unwrap();
+    let hl = Highlighter::new(&g);
+
+    // Push outer -> push inner -> pop = 2 returns directly to main (root).
+    let (_, st1) = hl.highlight_line(&LineState::root(), "BEGIN hi");
+    assert_eq!(st1.depth(), 1);
+    let (t2, st2) = hl.highlight_line(&st1, "INNER comment");
+    assert_eq!(st2.depth(), 2);
+    assert!(has_token("INNER comment", &t2, " comment", HighlightKind::Comment));
+    let (_, st3) = hl.highlight_line(&st2, "POP2");
+    assert!(st3.is_root());
+
+    // Push outer -> set alt -> pop returns to root.
+    let (_, s1) = hl.highlight_line(&LineState::root(), "BEGIN");
+    let (t_sw, s2) = hl.highlight_line(&s1, "SWITCH 123");
+    assert_eq!(s2.depth(), 1);
+    assert!(has_token("SWITCH 123", &t_sw, " 123", HighlightKind::Number));
+    let (_, s3) = hl.highlight_line(&s2, "DONE");
+    assert!(s3.is_root());
+}

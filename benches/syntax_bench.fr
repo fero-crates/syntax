@@ -1,0 +1,196 @@
+use std::bench::{Bencher, black_box};
+
+use syntax::{DocumentHighlight, Grammar, Highlighter, LineState, SyntaxSet};
+
+fn generate_fero_lines(num_lines: usize) -> Vec<String> {
+    let mut lines = Vec::with_capacity(num_lines);
+    let mut id = 0usize;
+    while lines.len() < num_lines {
+        lines.push(format!("/// Processes item #{} and returns the accumulated score.", id));
+        lines.push(format!(
+            "pub fn process_item_{}(input: &Record, limit: usize) -> Result<usize, Error> {{",
+            id
+        ));
+        lines.push(format!(
+            "    let mut total: usize = input.weight + {}; // base offset",
+            id
+        ));
+        lines.push("    let label = \"record_item\\n\";".to_string());
+        lines.push("    if total > limit && !label.is_empty() {".to_string());
+        lines.push(format!(
+            "        total = compute_hash_{}(total, 0xFF_u32 as usize);",
+            id % 16
+        ));
+        lines.push("    } else {".to_string());
+        lines.push("        return Ok(total);".to_string());
+        lines.push("    }".to_string());
+        lines.push("    Ok(total)".to_string());
+        lines.push("}".to_string());
+        lines.push(String::new());
+        id += 1;
+    }
+    lines.truncate(num_lines);
+    lines
+}
+
+fn generate_markdown_injected_lines(num_lines: usize) -> Vec<String> {
+    let mut lines = Vec::with_capacity(num_lines);
+    let mut section = 0usize;
+    while lines.len() < num_lines {
+        lines.push(format!("## Section {}: Highlighting & Injection", section));
+        lines.push(
+            "Use **declarative** grammars with `SyntaxSet::builtin()` and see [docs](https://fero-lang.org)."
+                .to_string(),
+        );
+        lines.push("```fero".to_string());
+        lines.push(format!("pub fn example_{}(x: i32) -> i32 {{", section));
+        lines.push("    let msg = \"hello\\nworld\";".to_string());
+        lines.push("    if x > 0 { x + 1 } else { 0 }".to_string());
+        lines.push("}".to_string());
+        lines.push("```".to_string());
+        lines.push("```rust".to_string());
+        lines.push(format!("struct Node{} {{ value: usize }}", section));
+        lines.push("```".to_string());
+        lines.push("```json".to_string());
+        lines.push("{\"ok\": true, \"items\": [1, 2, 3]}".to_string());
+        lines.push("```".to_string());
+        lines.push(String::new());
+        section += 1;
+    }
+    lines.truncate(num_lines);
+    lines
+}
+
+fn total_bytes(lines: &[String]) -> u64 {
+    let mut sum = 0u64;
+    for l in lines.iter() {
+        sum += l.len() as u64 + 1;
+    }
+    sum
+}
+
+#[bench]
+fn cold_syntax_set_builtin_init(b: &mut Bencher) {
+    b.iter(|| {
+        let set = SyntaxSet::builtin();
+        black_box(set.len())
+    });
+}
+
+#[bench]
+fn cold_fero_first_highlight(b: &mut Bencher) {
+    let spec = syntax::builtins::all_builtin_specs()[0];
+    b.iter(|| {
+        let g = Grammar::from_spec(spec);
+        let hl = Highlighter::new(&g);
+        let (toks, _) = hl.highlight_line(&LineState::root(), black_box("pub fn main() { let x = 42; }"));
+        black_box(toks.len())
+    });
+}
+
+#[bench]
+fn highlight_fero_1k_lines(b: &mut Bencher) {
+    let set = SyntaxSet::builtin();
+    let fero = set.find_by_extension("fr").unwrap();
+    let hl = set.highlighter(fero);
+    let owned = generate_fero_lines(1_000);
+    let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+    // Warm up regex compilation before timing steady-state highlight throughput.
+    let _ = hl.highlight_line(&LineState::root(), refs[0]);
+
+    b.set_bytes(total_bytes(owned.as_slice()));
+    b.iter(|| {
+        let mut state = LineState::root();
+        let mut count = 0usize;
+        for line in refs.iter() {
+            let (toks, next) = hl.highlight_line(&state, black_box(*line));
+            count += toks.len();
+            state = next;
+        }
+        black_box(count)
+    });
+}
+
+#[bench]
+fn highlight_rust_1k_lines(b: &mut Bencher) {
+    let set = SyntaxSet::builtin();
+    let rust = set.find_by_extension("rs").unwrap();
+    let hl = set.highlighter(rust);
+    let owned = generate_fero_lines(1_000);
+    let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+    let _ = hl.highlight_line(&LineState::root(), refs[0]);
+
+    b.set_bytes(total_bytes(owned.as_slice()));
+    b.iter(|| {
+        let mut state = LineState::root();
+        let mut count = 0usize;
+        for line in refs.iter() {
+            let (toks, next) = hl.highlight_line(&state, black_box(*line));
+            count += toks.len();
+            state = next;
+        }
+        black_box(count)
+    });
+}
+
+#[bench]
+fn highlight_markdown_injected_1k_lines(b: &mut Bencher) {
+    let set = SyntaxSet::builtin();
+    let md = set.find_by_extension("md").unwrap();
+    let hl = set.highlighter(md);
+    let owned = generate_markdown_injected_lines(1_000);
+    let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+    // Warm up Markdown + injected grammars.
+    let _ = DocumentHighlight::new(&hl, &refs[..15]);
+
+    b.set_bytes(total_bytes(owned.as_slice()));
+    b.iter(|| {
+        let mut state = LineState::root();
+        let mut count = 0usize;
+        for line in refs.iter() {
+            let (toks, next) = hl.highlight_line(&state, black_box(*line));
+            count += toks.len();
+            state = next;
+        }
+        black_box(count)
+    });
+}
+
+#[bench]
+fn incremental_single_line_edit_1k(b: &mut Bencher) {
+    let set = SyntaxSet::builtin();
+    let fero = set.find_by_extension("fr").unwrap();
+    let hl = set.highlighter(fero);
+    let owned = generate_fero_lines(1_000);
+    let mut refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+    let mut doc = DocumentHighlight::new(&hl, refs.as_slice());
+
+    let edit_a = "    let mut total: usize = input.weight + 999; // edited A";
+    let edit_b = "    let mut total: usize = input.weight + 1000; // edited B";
+    let mut toggle = false;
+
+    b.iter(|| {
+        toggle = !toggle;
+        refs[500] = if toggle { edit_a } else { edit_b };
+        let touched = doc.update_line(&hl, black_box(refs.as_slice()), 500);
+        black_box(touched)
+    });
+}
+
+#[bench]
+fn minified_single_line_100kb(b: &mut Bencher) {
+    let set = SyntaxSet::builtin();
+    let js = set.find_by_extension("js").unwrap();
+    let hl = set.highlighter(js);
+    let _ = hl.highlight_line(&LineState::root(), "const x = 1;");
+
+    let mut huge = String::with_capacity(102_400);
+    while huge.len() < 100_000 {
+        huge.push_str("const a=1;function f(x){return x+2;}");
+    }
+    b.set_bytes(huge.len() as u64);
+    b.iter(|| {
+        let (toks, _) = hl.highlight_line(&LineState::root(), black_box(huge.as_str()));
+        black_box(toks.len())
+    });
+}

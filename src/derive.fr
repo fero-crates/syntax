@@ -1,0 +1,354 @@
+//! Compile-time derive macro `#[derive(Syntax)]`.
+
+use std::{
+    fmt,
+    macros::{Code, Error, FromAttrs, TypeInfo, quote, read_file},
+};
+
+use crate::{
+    grammar::{ParsedAction, ParsedEmbed, ParsedGrammar, ParsedRule, parse_and_validate_toml},
+    kind::HighlightKind,
+};
+
+#[derive(FromAttrs)]
+struct SyntaxAttrs {
+    path: Option<String>,
+    source: Option<String>,
+}
+
+fn quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn emit_kind(kind: HighlightKind) -> String {
+    format!("::syntax::HighlightKind::{}", kind.variant_name())
+}
+
+fn emit_opt_str(opt: &Option<String>) -> String {
+    match opt {
+        Some(s) => format!("::std::option::Option::Some({})", quote_str(s.as_str())),
+        None => "::std::option::Option::None".to_string(),
+    }
+}
+
+fn emit_opt_kind(opt: Option<HighlightKind>) -> String {
+    opt.map_or_else(
+        || "::std::option::Option::None".to_string(),
+        |k| format!("::std::option::Option::Some({})", emit_kind(k)),
+    )
+}
+
+fn emit_rule(rule: &ParsedRule, caps_ref: &str) -> String {
+    let action_str = match &rule.action {
+        ParsedAction::None => "::syntax::ActionSpec::None".to_string(),
+        ParsedAction::Push(target) => {
+            format!("::syntax::ActionSpec::Push({})", quote_str(target.as_str()))
+        }
+        ParsedAction::Set(target) => {
+            format!("::syntax::ActionSpec::Set({})", quote_str(target.as_str()))
+        }
+        ParsedAction::Pop(n) => format!("::syntax::ActionSpec::Pop({})", n),
+    };
+
+    let embed_str = match &rule.embed {
+        ParsedEmbed::None => "::syntax::EmbedSpec::None".to_string(),
+        ParsedEmbed::Static {
+            language,
+            end_pattern,
+            end_scope,
+        } => {
+            format!(
+            "::syntax::EmbedSpec::Static {{ language: {}, end_pattern: {}, end_scope: {} }}",
+            quote_str(language.as_str()),
+            quote_str(end_pattern.as_str()),
+            emit_kind(*end_scope)
+        )
+        }
+        ParsedEmbed::Dynamic {
+            capture_group,
+            end_pattern,
+            end_scope,
+        } => {
+            format!(
+            "::syntax::EmbedSpec::Dynamic {{ capture_group: {}, end_pattern: {}, end_scope: {} }}",
+            capture_group,
+            quote_str(end_pattern.as_str()),
+            emit_kind(*end_scope)
+        )
+        }
+    };
+
+    let sym_str = rule.symbol.map_or_else(
+        || "::std::option::Option::None".to_string(),
+        |sym| {
+            format!(
+                "::std::option::Option::Some(::syntax::SymbolSpec {{ capture: {}, kind: ::syntax::SymbolKind::{} }})",
+                sym.capture,
+                sym.kind.variant_name()
+            )
+        },
+    );
+
+    format!(
+        "::syntax::RuleSpec {{ pattern: {}, scope: {}, captures: {}, action: {}, capture_end: {}, embed: {}, symbol: {} }}",
+        quote_str(rule.pattern.as_str()),
+        emit_opt_kind(rule.scope),
+        caps_ref,
+        action_str,
+        emit_opt_str(&rule.capture_end),
+        embed_str,
+        sym_str
+    )
+}
+
+fn emit_spec_body(g: &ParsedGrammar) -> String {
+    let mut body = String::new();
+
+    // Extensions static array
+    let exts_ref = if g.extensions.is_empty() {
+        "&::syntax::EMPTY_STRS".to_string()
+    } else {
+        let _ = fmt::write(
+            &mut body,
+            format_args!("        static __EXTS: [&str; {}] = [", g.extensions.len()),
+        );
+        for (i, e) in g.extensions.iter().enumerate() {
+            if i > 0 {
+                body.push_str(", ");
+            }
+            body.push_str(quote_str(e.as_str()).as_str());
+        }
+        body.push_str("];\n");
+        "&__EXTS".to_string()
+    };
+
+    // Aliases static array
+    let aliases_ref = if g.aliases.is_empty() {
+        "&::syntax::EMPTY_STRS".to_string()
+    } else {
+        let _ = fmt::write(
+            &mut body,
+            format_args!("        static __ALIASES: [&str; {}] = [", g.aliases.len()),
+        );
+        for (i, a) in g.aliases.iter().enumerate() {
+            if i > 0 {
+                body.push_str(", ");
+            }
+            body.push_str(quote_str(a.as_str()).as_str());
+        }
+        body.push_str("];\n");
+        "&__ALIASES".to_string()
+    };
+
+    // Brackets static array
+    let brackets_ref = if g.brackets.is_empty() {
+        "&::syntax::EMPTY_BRACKETS".to_string()
+    } else {
+        let _ = fmt::write(
+            &mut body,
+            format_args!(
+                "        static __BRACKETS: [(&str, &str); {}] = [",
+                g.brackets.len()
+            ),
+        );
+        for (i, (open, close)) in g.brackets.iter().enumerate() {
+            if i > 0 {
+                body.push_str(", ");
+            }
+            let _ = fmt::write(
+                &mut body,
+                format_args!("({}, {})", quote_str(open.as_str()), quote_str(close.as_str())),
+            );
+        }
+        body.push_str("];\n");
+        "&__BRACKETS".to_string()
+    };
+
+    // Contexts & per-rule captures static arrays
+    let mut ctx_items: Vec<String> = Vec::with_capacity(g.contexts.len());
+    for (ci, ctx) in g.contexts.iter().enumerate() {
+        let rules_ref = if ctx.rules.is_empty() {
+            "&::syntax::EMPTY_RULES".to_string()
+        } else {
+            let mut rule_exprs: Vec<String> = Vec::with_capacity(ctx.rules.len());
+            for (ri, r) in ctx.rules.iter().enumerate() {
+                let caps_ref = if r.captures.is_empty() {
+                    "&::syntax::EMPTY_CAPTURES".to_string()
+                } else {
+                    let cap_name = format!("__CAPS_{}_{}", ci, ri);
+                    let _ = fmt::write(
+                        &mut body,
+                        format_args!(
+                            "        static {}: [::syntax::CaptureScopeSpec; {}] = [",
+                            cap_name,
+                            r.captures.len()
+                        ),
+                    );
+                    for (k, c) in r.captures.iter().enumerate() {
+                        if k > 0 {
+                            body.push_str(", ");
+                        }
+                        let _ = fmt::write(
+                            &mut body,
+                            format_args!(
+                                "::syntax::CaptureScopeSpec {{ group: {}, kind: {} }}",
+                                c.group,
+                                emit_kind(c.kind)
+                            ),
+                        );
+                    }
+                    body.push_str("];\n");
+                    format!("&{}", cap_name)
+                };
+                rule_exprs.push(emit_rule(r, caps_ref.as_str()));
+            }
+            let rules_name = format!("__RULES_{}", ci);
+            let _ = fmt::write(
+                &mut body,
+                format_args!(
+                    "        static {}: [::syntax::RuleSpec; {}] = [",
+                    rules_name,
+                    rule_exprs.len()
+                ),
+            );
+            for (ri, re_str) in rule_exprs.iter().enumerate() {
+                if ri > 0 {
+                    body.push_str(", ");
+                }
+                body.push_str(re_str.as_str());
+            }
+            body.push_str("];\n");
+            format!("&{}", rules_name)
+        };
+        ctx_items.push(
+            format!(
+            "::syntax::ContextSpec {{ name: {}, default_scope: {}, rules: {} }}",
+            quote_str(ctx.name.as_str()),
+            emit_kind(ctx.default_scope),
+            rules_ref
+        ),
+        );
+    }
+
+    let _ = fmt::write(
+        &mut body,
+        format_args!(
+            "        static __CONTEXTS: [::syntax::ContextSpec; {}] = [",
+            ctx_items.len()
+        ),
+    );
+    for (ci, cs) in ctx_items.iter().enumerate() {
+        if ci > 0 {
+            body.push_str(", ");
+        }
+        body.push_str(cs.as_str());
+    }
+    body.push_str("];\n");
+
+    let block_comment = match &g.block_comment {
+        Some((open, close)) => {
+            format!(
+            "::std::option::Option::Some(({}, {}))",
+            quote_str(open.as_str()),
+            quote_str(close.as_str())
+        )
+        }
+        None => "::std::option::Option::None".to_string(),
+    };
+
+    let _ = fmt::write(
+        &mut body,
+        format_args!(
+            "        static __SPEC: ::syntax::GrammarSpec = ::syntax::GrammarSpec {{ name: {}, id: {}, extensions: {}, aliases: {}, line_comment: {}, block_comment: {}, brackets: {}, contexts: &__CONTEXTS }};\n",
+            quote_str(g.name.as_str()),
+            quote_str(g.id.as_str()),
+            exts_ref,
+            aliases_ref,
+            emit_opt_str(&g.line_comment),
+            block_comment,
+            brackets_ref
+        ),
+    );
+    body.push_str("        &__SPEC\n");
+    body
+}
+
+/// Derives [`StaticGrammar`](crate::StaticGrammar) and an inherent
+/// `pub fn grammar() -> syntax::Grammar` constructor for a struct annotated
+/// with `#[syntax(path = "...")]` or `#[syntax(source = "...")]`.
+///
+/// Parses and validates the TOML grammar — including every scope name, context
+/// transition target, symbol kind, and regular expression — at compile time.
+/// The generated code embeds static `&'static` specs with zero runtime TOML
+/// parsing and lazy regex compilation on first highlight.
+#[derive_macro(Syntax, attrs = [syntax])]
+pub fn syntax_derive(t: &TypeInfo) -> Result<Code, Error> {
+    if t.is_enum() {
+        return Err(Error::at(
+            t,
+            "#[derive(Syntax)] is only supported on structs",
+        ));
+    }
+
+    let attrs: SyntaxAttrs = t.parse_attrs("syntax")?;
+    let src = match (&attrs.source, &attrs.path) {
+        (Some(_), Some(_)) => {
+            return Err(Error::at(
+                t,
+                "#[syntax(...)] accepts either `source` or `path`, not both",
+            ));
+        }
+        (Some(s), None) => s.clone(),
+        (None, Some(p)) => read_file(p.as_str())?,
+        (None, None) => {
+            return Err(Error::at(
+                t,
+                "#[derive(Syntax)] requires `#[syntax(path = \"...\")]` or `#[syntax(source = \"...\")]`",
+            ));
+        }
+    };
+
+    // Parse, validate contexts/scopes/symbols, and compile every regex at
+    // compile time.
+    let (parsed, _compiled) =
+        parse_and_validate_toml(src.as_str()).map_err(|e| Error::at(t, e.to_string().as_str()))?;
+
+    let spec_body = emit_spec_body(&parsed);
+    let trait_methods = format!(
+        "fn spec() -> &'static ::syntax::GrammarSpec {{\n{}    }}",
+        spec_body
+    );
+
+    let mut out = t.impl_for_with(
+        "::syntax::StaticGrammar",
+        Code::new(),
+        Code::from_text(trait_methods.as_str()),
+    );
+
+    let impl_gen = t.generics().impl_generics(&Code::new());
+    let self_ty = t.self_type();
+    let inherent = quote! {
+        impl #impl_gen #self_ty {
+            pub fn grammar() -> ::syntax::Grammar {
+                <Self as ::syntax::StaticGrammar>::grammar()
+            }
+        }
+    };
+    out.push(&inherent);
+
+    Ok(out)
+}

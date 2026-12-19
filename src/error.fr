@@ -1,0 +1,52 @@
+//! Error types for grammar parsing, validation, and loading.
+
+use std::fmt;
+
+/// Error returned when parsing, validating, or loading a syntax grammar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyntaxError {
+    /// Failed to parse TOML syntax.
+    Toml(String),
+    /// Grammar structure, scope name, context target, or rule option is invalid.
+    InvalidGrammar(String),
+    /// A rule's regular expression failed to compile.
+    InvalidRegex {
+        context: String,
+        pattern: String,
+        message: String,
+    },
+    /// Failed to read a grammar file or directory from disk.
+    Io { path: String, message: String },
+}
+
+impl SyntaxError {
+    /// Creates an [`SyntaxError::InvalidGrammar`] error with `message`.
+    pub fn invalid(message: impl Into<String>) -> SyntaxError {
+        SyntaxError::InvalidGrammar(message.into())
+    }
+}
+
+impl fmt::Display for SyntaxError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            SyntaxError::Toml(msg) => write!(f, "TOML parse error: {}", msg),
+            SyntaxError::InvalidGrammar(msg) => write!(f, "invalid syntax grammar: {}", msg),
+            SyntaxError::InvalidRegex {
+                context,
+                pattern,
+                message,
+            } => {
+                write!(
+                f,
+                "invalid regex `{}` in context `{}`: {}",
+                pattern, context, message
+            )
+            }
+            SyntaxError::Io { path, message } => {
+                write!(f, "failed to read `{}`: {}", path, message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for SyntaxError {}
