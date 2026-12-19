@@ -7,20 +7,26 @@ fn generate_fero_lines(num_lines: usize) -> Vec<String> {
     let mut id = 0usize;
     while lines.len() < num_lines {
         lines.push(format!("/// Processes item #{} and returns the accumulated score.", id));
-        lines.push(format!(
+        lines.push(
+            format!(
             "pub fn process_item_{}(input: &Record, limit: usize) -> Result<usize, Error> {{",
             id
-        ));
-        lines.push(format!(
+        ),
+        );
+        lines.push(
+            format!(
             "    let mut total: usize = input.weight + {}; // base offset",
             id
-        ));
+        ),
+        );
         lines.push("    let label = \"record_item\\n\";".to_string());
         lines.push("    if total > limit && !label.is_empty() {".to_string());
-        lines.push(format!(
+        lines.push(
+            format!(
             "        total = compute_hash_{}(total, 0xFF_u32 as usize);",
             id % 16
-        ));
+        ),
+        );
         lines.push("    } else {".to_string());
         lines.push("        return Ok(total);".to_string());
         lines.push("    }".to_string());
@@ -83,7 +89,10 @@ fn cold_fero_first_highlight(b: &mut Bencher) {
     b.iter(|| {
         let g = Grammar::from_spec(spec);
         let hl = Highlighter::new(&g);
-        let (toks, _) = hl.highlight_line(&LineState::root(), black_box("pub fn main() { let x = 42; }"));
+        let (toks, _) = hl.highlight_line(
+            &LineState::root(),
+            black_box("pub fn main() { let x = 42; }"),
+        );
         black_box(toks.len())
     });
 }
@@ -95,7 +104,8 @@ fn highlight_fero_1k_lines(b: &mut Bencher) {
     let hl = set.highlighter(fero);
     let owned = generate_fero_lines(1_000);
     let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-    // Warm up regex compilation before timing steady-state highlight throughput.
+    // Warm up regex compilation before timing steady-state highlight
+    // throughput.
     let _ = hl.highlight_line(&LineState::root(), refs[0]);
 
     b.set_bytes(total_bytes(owned.as_slice()));

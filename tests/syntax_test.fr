@@ -1,8 +1,4 @@
-use std::{
-    env,
-    fs,
-    path::Path,
-};
+use std::{env, fs, path::Path};
 
 use syntax::{
     DocumentHighlight, Grammar, HighlightKind, Highlighter, LineState, StaticGrammar, SymbolKind,
@@ -18,8 +14,7 @@ use syntax::{
 struct MiniLang;
 
 #[derive(Syntax)]
-#[syntax(
-    source = r##"
+#[syntax(source = r##"
 name = "InlineScript"
 id = "inlinescript"
 extensions = ["inl"]
@@ -34,8 +29,7 @@ rules = [
   { match = "\"(?:\\\\.|[^\"\\\\])*\"", scope = "string" },
   { match = "\\b[0-9]+\\b", scope = "number" },
 ]
-"##
-)]
+"##)]
 struct InlineScript;
 
 fn token_kinds_for<'a>(line: &'a str, tokens: &[syntax::Token]) -> Vec<(&'a str, HighlightKind)> {
@@ -215,7 +209,8 @@ rules = [
 
     let loaded = set.load_dir(tmp.as_path()).unwrap();
     assert_eq!(loaded, 2);
-    // 1 added (`customdsl`), 1 overridden (`json`) -> total count increases by 1.
+    // 1 added (`customdsl`), 1 overridden (`json`) -> total count increases by
+    // 1.
     assert_eq!(set.len(), initial_count + 1);
 
     let cdsl = set.find_by_extension("cdsl").unwrap();
@@ -225,7 +220,8 @@ rules = [
         "customdsl"
     );
 
-    // Overridden `json` grammar now uses `CustomJSON` and serves `.jcustom` too!
+    // Overridden `json` grammar now uses `CustomJSON` and serves `.jcustom`
+    // too!
     let json = set.find_by_name("json").unwrap();
     assert_eq!(json.name(), "CustomJSON");
     assert_eq!(set.find_by_extension("jcustom").unwrap().id(), "json");
@@ -381,13 +377,15 @@ fn incremental_document_highlight_invalidation() {
     ];
     let mut doc = DocumentHighlight::new(&hl, lines.as_slice());
 
-    // Editing line 1 without changing end-of-line state re-highlights ONLY 1 line!
+    // Editing line 1 without changing end-of-line state re-highlights ONLY 1
+    // line!
     lines[1] = "    let x = 100;";
     let touched = doc.update_line(&hl, lines.as_slice(), 1);
     assert_eq!(touched, 1);
     assert!(has_token(lines[1], doc.line_tokens(1), "100", HighlightKind::Number));
 
-    // Opening a block comment on line 1 propagates down to the end of the file (lines 1..5 = 4 lines).
+    // Opening a block comment on line 1 propagates down to the end of the file
+    // (lines 1..5 = 4 lines).
     lines[1] = "    /* start comment";
     let touched = doc.update_line(&hl, lines.as_slice(), 1);
     assert_eq!(touched, 4);
@@ -433,7 +431,8 @@ fn bracket_matching_skips_strings_and_comments() {
     assert_eq!(match_bracket(lines.as_slice(), &doc, 1, 24), None);
     assert_eq!(match_bracket(lines.as_slice(), &doc, 2, 7), None);
 
-    // Nested brackets on line 3: `[` at col 12 -> `]` at col 23; `(` at col 16 -> `)` at col 22
+    // Nested brackets on line 3: `[` at col 12 -> `]` at col 23; `(` at col 16
+    // -> `)` at col 22
     assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 12), Some((3, 23)));
     assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 16), Some((3, 22)));
     assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 22), Some((3, 16)));
@@ -458,7 +457,8 @@ fn brackets_around_finds_innermost_enclosing_pair() {
         Some(((1, 12), (1, 17)))
     );
 
-    // After `bar(1, 2), ` at `"a)b"` (col 20) or `, ` (col 25): encloses `call(` at 8 and `)` at 33!
+    // After `bar(1, 2), ` at `"a)b"` (col 20) or `, ` (col 25): encloses
+    // `call(` at 8 and `)` at 33!
     assert_eq!(
         brackets_around(lines.as_slice(), &doc, 1, 25),
         Some(((1, 8), (1, 33)))
@@ -554,7 +554,8 @@ fn max_line_len_cap_guards_huge_minified_lines() {
     }
     let (toks, st) = hl.highlight_line(&LineState::root(), huge.as_str());
     assert!(st.is_root());
-    // Tokens still cover the full 100KB line cleanly without panicking or hanging!
+    // Tokens still cover the full 100KB line cleanly without panicking or
+    // hanging!
     assert_eq!(toks.first().unwrap().start, 0);
     assert_eq!(toks.last().unwrap().end, huge.len());
     assert_eq!(toks[0].kind, HighlightKind::Keyword);
@@ -629,7 +630,9 @@ fn all_builtin_languages_smoke_test() {
 
     // Spot-check helper function usage
     let sample = "let x = 1;";
-    let (toks, _) = set.highlighter(set.find_by_name("fero").unwrap()).highlight_line(&LineState::root(), sample);
+    let (toks, _) = set
+        .highlighter(set.find_by_name("fero").unwrap())
+        .highlight_line(&LineState::root(), sample);
     let pairs = token_kinds_for(sample, &toks);
     assert_eq!(pairs[0], ("let", HighlightKind::Keyword));
 }
@@ -685,4 +688,63 @@ rules = [
     assert!(has_token("SWITCH 123", &t_sw, " 123", HighlightKind::Number));
     let (_, s3) = hl.highlight_line(&s2, "DONE");
     assert!(s3.is_root());
+}
+
+struct ChunkedDoc {
+    lines: Vec<Vec<String>>,
+}
+
+impl syntax::LineSource for ChunkedDoc {
+    fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn read_line<'a>(&'a self, line: usize, scratch: &'a mut String) -> &'a str {
+        let parts = &self.lines[line];
+        if parts.len() == 1 {
+            return parts[0].as_str();
+        }
+        scratch.clear();
+        for p in parts.iter() {
+            scratch.push_str(p.as_str());
+        }
+        scratch.as_str()
+    }
+}
+
+#[test]
+fn custom_line_source_supports_chunked_buffers_and_line_endings() {
+    let set = SyntaxSet::builtin();
+    let fero = set.find_by_extension("fr").unwrap();
+    let hl = set.highlighter(fero);
+
+    let mut doc_src = ChunkedDoc {
+        lines: vec![
+            vec!["fn demo(x: usize) -> usize {\r\n".to_string()],
+            // Simulate a line spanning two rope chunks!
+            vec!["    let s = \"hello ".to_string(), "world\";\n".to_string()],
+            vec!["    x + (1 + 2)\n".to_string()],
+            vec!["}".to_string()],
+        ],
+    };
+
+    let mut dh = hl.highlight_document(&doc_src);
+    assert_eq!(dh.len(), 4);
+    assert_eq!(dh.kind_at(0, 0), HighlightKind::Keyword);
+    assert_eq!(dh.kind_at(1, 12), HighlightKind::String);
+    assert_eq!(match_bracket(&doc_src, &dh, 0, 27), Some((3, 0)));
+    assert_eq!(
+        brackets_around(&doc_src, &dh, 2, 11),
+        Some(((2, 8), (2, 14)))
+    );
+
+    let syms = hl.outline_lines(&doc_src);
+    assert_eq!(syms.len(), 1);
+    assert_eq!(syms[0].name, "demo");
+
+    // Incremental single-line update on a chunked line
+    doc_src.lines[1] = vec!["    /* open ".to_string(), "comment\n".to_string()];
+    let changed = dh.update_line(&hl, &doc_src, 1);
+    assert_eq!(changed, 3);
+    assert_eq!(dh.kind_at(2, 4), HighlightKind::Comment);
 }

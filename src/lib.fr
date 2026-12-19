@@ -100,7 +100,7 @@ pub use self::grammar::{EMPTY_BRACKETS, EMPTY_CAPTURES, EMPTY_RULES, EMPTY_STRS}
 pub use self::{
     derive::Syntax,
     engine::{
-        DEFAULT_MAX_LINE_LEN, DocumentHighlight, Highlighter, LineState, SyntaxSet,
+        DEFAULT_MAX_LINE_LEN, DocumentHighlight, Highlighter, LineSource, LineState, SyntaxSet,
         brackets_around, is_name_at, match_bracket,
     },
     error::SyntaxError,
