@@ -657,8 +657,7 @@ impl<'a> Highlighter<'a> {
                 embed_cache = CachedMatch::Unknown;
             }
 
-            // 2. Evaluate dynamic literal end delimiter (from `capture_end`),
-            //    if any.
+            // 2. Evaluate dynamic literal end delimiter (from `capture_end`), if any.
             let mut dyn_hit: Option<(usize, usize)> = None;
             if let Some(end_lit) = state.active_dynamic_end() {
                 if !end_lit.is_empty() {
@@ -690,8 +689,8 @@ impl<'a> Highlighter<'a> {
                 }
             }
 
-            // 3. Scan active context's rules (unless an embed/dynamic end
-            //    already matched right at `pos`).
+            // 3. Scan active context's rules (unless an embed/dynamic end already matched right at
+            //    `pos`).
             if best_start > pos {
                 if let Some(ctx) = active_ctx {
                     if cached_key != (grammar_slot, ctx_id) {

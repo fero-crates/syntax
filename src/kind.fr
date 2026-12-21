@@ -8,35 +8,65 @@ use std::fmt;
 /// renderers, and CLI tools share one consistent set of semantic scopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HighlightKind {
+    /// Unstyled or default text.
     Plain,
+    /// Line or block comment.
     Comment,
+    /// Documentation comment.
     DocComment,
+    /// String or character literal.
     String,
+    /// Escape sequence inside a literal.
     Escape,
+    /// Numeric literal.
     Number,
+    /// Language keyword (declarations, modifiers, storage).
     Keyword,
+    /// Control-flow keyword (`if`, `else`, `for`, `return`, etc.).
     KeywordControl,
+    /// Type name, primitive type, or class/struct/enum identifier.
     Type,
+    /// Function declaration or call.
     Function,
+    /// Method declaration or call.
     Method,
+    /// Variable identifier.
     Variable,
+    /// Function or closure parameter.
     Parameter,
+    /// Struct field, object property, or map key.
     Property,
+    /// Constant or enum variant identifier.
     Constant,
+    /// Macro invocation or definition.
     Macro,
+    /// Attribute, annotation, or decorator.
     Attribute,
+    /// Operator symbol (`+`, `==`, `->`, etc.).
     Operator,
+    /// General punctuation (`,`, `;`, `.`, `:`, etc.).
     Punctuation,
+    /// Delimiter bracket (`()`, `[]`, `{}`).
     Bracket,
+    /// Markup tag name (HTML/XML).
     Tag,
+    /// Label or lifetime identifier.
     Label,
+    /// Module, crate, or namespace identifier.
     Namespace,
+    /// Markup heading.
     Heading,
+    /// Italic or emphasized markup text.
     Emphasis,
+    /// Bold or strong markup text.
     Strong,
+    /// Hyperlink or URL in markup.
     Link,
+    /// Inline or fenced code in markup.
     Code,
+    /// Added line in a diff.
     DiffAdd,
+    /// Deleted line in a diff.
     DiffDelete,
 }
 
@@ -272,13 +302,21 @@ impl Token {
 /// Semantic category of an outline symbol extracted by a grammar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SymbolKind {
+    /// Function or method definition.
     Function,
+    /// Type alias, class, or interface definition.
     Type,
+    /// Struct definition.
     Struct,
+    /// Enum definition.
     Enum,
+    /// Trait or protocol definition.
     Trait,
+    /// Module or namespace definition.
     Module,
+    /// Constant or static definition.
     Constant,
+    /// Document or section heading.
     Heading,
 }
 

@@ -200,7 +200,7 @@ static PY_CTXS: [ContextSpec; 5] = [
     },
 ];
 
-pub static PYTHON_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static PYTHON_SPEC: GrammarSpec = GrammarSpec {
     name: "Python",
     id: "python",
     extensions: &PY_EXTS,
@@ -301,7 +301,7 @@ static JS_CTXS: [ContextSpec; 6] = [
     },
 ];
 
-pub static JAVASCRIPT_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static JAVASCRIPT_SPEC: GrammarSpec = GrammarSpec {
     name: "JavaScript",
     id: "javascript",
     extensions: &JS_EXTS,
@@ -427,7 +427,7 @@ static TS_CTXS: [ContextSpec; 6] = [
     },
 ];
 
-pub static TYPESCRIPT_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static TYPESCRIPT_SPEC: GrammarSpec = GrammarSpec {
     name: "TypeScript",
     id: "typescript",
     extensions: &TS_EXTS,
@@ -523,7 +523,7 @@ static BASH_CTXS: [ContextSpec; 4] = [
     },
 ];
 
-pub static BASH_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static BASH_SPEC: GrammarSpec = GrammarSpec {
     name: "Bash",
     id: "bash",
     extensions: &BASH_EXTS,
@@ -616,7 +616,7 @@ static RUBY_CTXS: [ContextSpec; 4] = [
     },
 ];
 
-pub static RUBY_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static RUBY_SPEC: GrammarSpec = GrammarSpec {
     name: "Ruby",
     id: "ruby",
     extensions: &RUBY_EXTS,
@@ -728,7 +728,7 @@ static PHP_CTXS: [ContextSpec; 5] = [
     },
 ];
 
-pub static PHP_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static PHP_SPEC: GrammarSpec = GrammarSpec {
     name: "PHP",
     id: "php",
     extensions: &PHP_EXTS,
@@ -808,7 +808,7 @@ static SQL_CTXS: [ContextSpec; 4] = [
     },
 ];
 
-pub static SQL_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static SQL_SPEC: GrammarSpec = GrammarSpec {
     name: "SQL",
     id: "sql",
     extensions: &SQL_EXTS,

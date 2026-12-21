@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! Pure-Fero, zero-C/zero-WASM, linear-time declarative state-machine syntax
 //! highlighting, language injection, lexical bracket matching, and symbol
 //! outline extraction.

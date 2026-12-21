@@ -119,7 +119,7 @@ static TOML_CTXS: [ContextSpec; 5] = [
     },
 ];
 
-pub static TOML_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static TOML_SPEC: GrammarSpec = GrammarSpec {
     name: "TOML",
     id: "toml",
     extensions: &TOML_EXTS,
@@ -179,7 +179,7 @@ static JSON_CTXS: [ContextSpec; 3] = [
     },
 ];
 
-pub static JSON_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static JSON_SPEC: GrammarSpec = GrammarSpec {
     name: "JSON",
     id: "json",
     extensions: &JSON_EXTS,
@@ -245,7 +245,7 @@ static YAML_CTXS: [ContextSpec; 3] = [
     },
 ];
 
-pub static YAML_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static YAML_SPEC: GrammarSpec = GrammarSpec {
     name: "YAML",
     id: "yaml",
     extensions: &YAML_EXTS,
@@ -331,7 +331,7 @@ static CSS_CTXS: [ContextSpec; 4] = [
     },
 ];
 
-pub static CSS_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static CSS_SPEC: GrammarSpec = GrammarSpec {
     name: "CSS",
     id: "css",
     extensions: &CSS_EXTS,
@@ -471,7 +471,7 @@ static HTML_CTXS: [ContextSpec; 5] = [
     },
 ];
 
-pub static HTML_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static HTML_SPEC: GrammarSpec = GrammarSpec {
     name: "HTML",
     id: "html",
     extensions: &HTML_EXTS,
@@ -563,7 +563,7 @@ static MD_CTXS: [ContextSpec; 1] = [ContextSpec {
     rules: &MD_MAIN_RULES,
 }];
 
-pub static MARKDOWN_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static MARKDOWN_SPEC: GrammarSpec = GrammarSpec {
     name: "Markdown",
     id: "markdown",
     extensions: &MD_EXTS,
@@ -597,7 +597,7 @@ static DIFF_CTXS: [ContextSpec; 1] = [ContextSpec {
     rules: &DIFF_MAIN_RULES,
 }];
 
-pub static DIFF_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static DIFF_SPEC: GrammarSpec = GrammarSpec {
     name: "Diff",
     id: "diff",
     extensions: &DIFF_EXTS,

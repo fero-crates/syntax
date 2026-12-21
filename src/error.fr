@@ -11,12 +11,20 @@ pub enum SyntaxError {
     InvalidGrammar(String),
     /// A rule's regular expression failed to compile.
     InvalidRegex {
+        /// Name of the grammar context containing the failing rule.
         context: String,
+        /// The regular expression pattern that failed to compile.
         pattern: String,
+        /// Detailed error message from the regex compiler.
         message: String,
     },
     /// Failed to read a grammar file or directory from disk.
-    Io { path: String, message: String },
+    Io {
+        /// Path of the file or directory that could not be read.
+        path: String,
+        /// Underlying I/O error message.
+        message: String,
+    },
 }
 
 impl SyntaxError {

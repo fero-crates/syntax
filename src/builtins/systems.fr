@@ -243,7 +243,7 @@ static FERO_CTXS: [ContextSpec; 5] = [
     },
 ];
 
-pub static FERO_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static FERO_SPEC: GrammarSpec = GrammarSpec {
     name: "Fero",
     id: "fero",
     extensions: &FERO_EXTS,
@@ -261,7 +261,7 @@ pub static FERO_SPEC: GrammarSpec = GrammarSpec {
 static RUST_EXTS: [&str; 1] = ["rs"];
 static RUST_ALIASES: [&str; 2] = ["rust", "rs"];
 
-pub static RUST_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static RUST_SPEC: GrammarSpec = GrammarSpec {
     name: "Rust",
     id: "rust",
     extensions: &RUST_EXTS,
@@ -365,7 +365,7 @@ static GO_CTXS: [ContextSpec; 4] = [
     },
 ];
 
-pub static GO_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static GO_SPEC: GrammarSpec = GrammarSpec {
     name: "Go",
     id: "go",
     extensions: &GO_EXTS,
@@ -456,7 +456,7 @@ static C_CTXS: [ContextSpec; 4] = [
     },
 ];
 
-pub static C_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static C_SPEC: GrammarSpec = GrammarSpec {
     name: "C",
     id: "c",
     extensions: &C_EXTS,
@@ -565,7 +565,7 @@ static CPP_CTXS: [ContextSpec; 5] = [
     },
 ];
 
-pub static CPP_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static CPP_SPEC: GrammarSpec = GrammarSpec {
     name: "C++",
     id: "cpp",
     extensions: &CPP_EXTS,
@@ -664,7 +664,7 @@ static SWIFT_CTXS: [ContextSpec; 4] = [
     },
 ];
 
-pub static SWIFT_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static SWIFT_SPEC: GrammarSpec = GrammarSpec {
     name: "Swift",
     id: "swift",
     extensions: &SWIFT_EXTS,
@@ -770,7 +770,7 @@ static JAVA_CTXS: [ContextSpec; 5] = [
     },
 ];
 
-pub static JAVA_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static JAVA_SPEC: GrammarSpec = GrammarSpec {
     name: "Java",
     id: "java",
     extensions: &JAVA_EXTS,
@@ -871,7 +871,7 @@ static CSHARP_CTXS: [ContextSpec; 4] = [
     },
 ];
 
-pub static CSHARP_SPEC: GrammarSpec = GrammarSpec {
+pub(crate) static CSHARP_SPEC: GrammarSpec = GrammarSpec {
     name: "C#",
     id: "csharp",
     extensions: &CSHARP_EXTS,

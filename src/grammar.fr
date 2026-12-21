@@ -53,14 +53,20 @@ pub enum EmbedSpec {
     None,
     /// Inject a fixed language by id, alias, or extension.
     Static {
+        /// Target language identifier, alias, or file extension.
         language: &'static str,
+        /// Regex pattern that terminates the embedded language region.
         end_pattern: &'static str,
+        /// Highlight kind applied to the terminating delimiter match.
         end_scope: HighlightKind,
     },
     /// Inject a language whose name is captured by `capture_group`.
     Dynamic {
+        /// Capture group index from the opening rule holding the language name.
         capture_group: usize,
+        /// Regex pattern that terminates the embedded language region.
         end_pattern: &'static str,
+        /// Highlight kind applied to the terminating delimiter match.
         end_scope: HighlightKind,
     },
 }
