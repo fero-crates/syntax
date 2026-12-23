@@ -344,7 +344,8 @@ impl SyntaxSet {
     ///
     /// Returns [`SyntaxError`] if `dir` cannot be read or any `.toml` file
     /// fails to parse or validate.
-    pub fn load_dir(&mut self, dir: &Path) -> Result<usize, SyntaxError> {
+    pub fn load_dir<P: AsRef<Path>>(&mut self, dir: P) -> Result<usize, SyntaxError> {
+        let dir = dir.as_ref();
         let entries = fs::read_dir(dir).map_err(|e| SyntaxError::Io {
             path: dir.to_string_lossy().to_string(),
             message: e.to_string(),
@@ -389,7 +390,8 @@ impl SyntaxSet {
 
     /// Looks up a grammar for a file path by examining its extension or
     /// filename.
-    pub fn find_by_path(&self, path: &Path) -> Option<&Grammar> {
+    pub fn find_by_path<P: AsRef<Path>>(&self, path: P) -> Option<&Grammar> {
+        let path = path.as_ref();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             if let Some(g) = self.find_by_extension(ext) {
                 return Some(g);
