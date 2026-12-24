@@ -1,6 +1,6 @@
 [package]
 name = "syntax"
-version = "0.2.3"
+version = "0.3.0"
 description = "Pure-Fero declarative syntax highlighting, language injection, bracket matching, and symbol outline"
 license = "MIT"
 repository = "https://github.com/fero-crates/syntax"
@@ -9,5 +9,5 @@ categories = ["text-processing", "parser-implementations"]
 keywords = ["syntax", "highlighting", "editor", "grammar", "outline"]
 
 [dependencies]
-regex = "0.1.7"
-toml = "0.1.5"
+regex = "0.2.0"
+toml = "0.2.0"

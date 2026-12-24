@@ -2,7 +2,7 @@ use std::{env, fs, path::Path};
 
 use syntax::{
     DocumentHighlight, Grammar, HighlightKind, Highlighter, LineState, StaticGrammar, SymbolKind,
-    Syntax, SyntaxError, SyntaxSet, brackets_around, is_name_at, match_bracket,
+    Syntax, SyntaxError, SyntaxSet, Token,
 };
 
 // ---------------------------------------------------------------------------
@@ -422,20 +422,20 @@ fn bracket_matching_skips_strings_and_comments() {
     let doc = DocumentHighlight::new(&hl, lines.as_slice());
 
     // Forward `{` on line 0 col 16 -> line 4 col 0
-    assert_eq!(match_bracket(lines.as_slice(), &doc, 0, 16), Some((4, 0)));
+    assert_eq!(doc.match_bracket(lines.as_slice(), 0, 16), Some((4, 0)));
     // Backward `}` on line 4 col 0 -> line 0 col 16
-    assert_eq!(match_bracket(lines.as_slice(), &doc, 4, 0), Some((0, 16)));
+    assert_eq!(doc.match_bracket(lines.as_slice(), 4, 0), Some((0, 16)));
 
     // Brackets inside string or comment return None!
-    assert_eq!(match_bracket(lines.as_slice(), &doc, 1, 13), None);
-    assert_eq!(match_bracket(lines.as_slice(), &doc, 1, 24), None);
-    assert_eq!(match_bracket(lines.as_slice(), &doc, 2, 7), None);
+    assert_eq!(doc.match_bracket(lines.as_slice(), 1, 13), None);
+    assert_eq!(doc.match_bracket(lines.as_slice(), 1, 24), None);
+    assert_eq!(doc.match_bracket(lines.as_slice(), 2, 7), None);
 
     // Nested brackets on line 3: `[` at col 12 -> `]` at col 23; `(` at col 16
     // -> `)` at col 22
-    assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 12), Some((3, 23)));
-    assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 16), Some((3, 22)));
-    assert_eq!(match_bracket(lines.as_slice(), &doc, 3, 22), Some((3, 16)));
+    assert_eq!(doc.match_bracket(lines.as_slice(), 3, 12), Some((3, 23)));
+    assert_eq!(doc.match_bracket(lines.as_slice(), 3, 16), Some((3, 22)));
+    assert_eq!(doc.match_bracket(lines.as_slice(), 3, 22), Some((3, 16)));
 }
 
 #[test]
@@ -453,25 +453,25 @@ fn brackets_around_finds_innermost_enclosing_pair() {
 
     // Inside `bar(1, 2)` at `2` (col 16): encloses `(` at 12 and `)` at 17.
     assert_eq!(
-        brackets_around(lines.as_slice(), &doc, 1, 16),
+        doc.brackets_around(lines.as_slice(), 1, 16),
         Some(((1, 12), (1, 17)))
     );
 
     // After `bar(1, 2), ` at `"a)b"` (col 20) or `, ` (col 25): encloses
     // `call(` at 8 and `)` at 33!
     assert_eq!(
-        brackets_around(lines.as_slice(), &doc, 1, 25),
+        doc.brackets_around(lines.as_slice(), 1, 25),
         Some(((1, 8), (1, 33)))
     );
 
     // Before `call` (col 4): encloses `fn outer() { ... }` at (0, 11)..(2, 0).
     assert_eq!(
-        brackets_around(lines.as_slice(), &doc, 1, 4),
+        doc.brackets_around(lines.as_slice(), 1, 4),
         Some(((0, 11), (2, 0)))
     );
 
     // Before `{` on line 0 (col 0): no enclosing brackets.
-    assert_eq!(brackets_around(lines.as_slice(), &doc, 0, 0), None);
+    assert_eq!(doc.brackets_around(lines.as_slice(), 0, 0), None);
 }
 
 #[test]
@@ -484,21 +484,29 @@ fn is_name_at_distinguishes_identifiers_from_keywords_strings_comments() {
     let (toks, _) = hl.highlight_line(&LineState::root(), line);
 
     // `let` (col 0) is Keyword -> false
-    assert!(!is_name_at(line, &toks, 0));
+    assert!(!Token::is_name_at(line, &toks, 0));
     // space (col 3) -> false
-    assert!(!is_name_at(line, &toks, 3));
+    assert!(!Token::is_name_at(line, &toks, 3));
     // `count` (col 4) is Plain identifier -> true
-    assert!(is_name_at(line, &toks, 4));
+    assert!(Token::is_name_at(line, &toks, 4));
     // `compute` (col 12) is Function -> true
-    assert!(is_name_at(line, &toks, 12));
+    assert!(Token::is_name_at(line, &toks, 12));
     // `foo` (col 20) is Plain identifier -> true
-    assert!(is_name_at(line, &toks, 20));
+    assert!(Token::is_name_at(line, &toks, 20));
     // `bar` inside string (col 26) -> false
-    assert!(!is_name_at(line, &toks, 26));
+    assert!(!Token::is_name_at(line, &toks, 26));
     // `42` (col 34) is Number -> false
-    assert!(!is_name_at(line, &toks, 34));
+    assert!(!Token::is_name_at(line, &toks, 34));
     // `baz` inside comment (col 41) -> false
-    assert!(!is_name_at(line, &toks, 41));
+    assert!(!Token::is_name_at(line, &toks, 41));
+
+    // DocumentHighlight::is_name_at delegates consistently.
+    let lines = [line];
+    let doc = DocumentHighlight::new(&hl, lines.as_slice());
+    assert!(!doc.is_name_at(lines.as_slice(), 0, 0));
+    assert!(doc.is_name_at(lines.as_slice(), 0, 4));
+    assert!(doc.is_name_at(lines.as_slice(), 0, 12));
+    assert!(!doc.is_name_at(lines.as_slice(), 0, 26));
 }
 
 #[test]
@@ -735,9 +743,9 @@ fn custom_line_source_supports_chunked_buffers_and_line_endings() {
     assert_eq!(dh.len(), 4);
     assert_eq!(dh.kind_at(0, 0), HighlightKind::Keyword);
     assert_eq!(dh.kind_at(1, 12), HighlightKind::String);
-    assert_eq!(match_bracket(&doc_src, &dh, 0, 27), Some((3, 0)));
+    assert_eq!(dh.match_bracket(&doc_src, 0, 27), Some((3, 0)));
     assert_eq!(
-        brackets_around(&doc_src, &dh, 2, 11),
+        dh.brackets_around(&doc_src, 2, 11),
         Some(((2, 8), (2, 14)))
     );
 

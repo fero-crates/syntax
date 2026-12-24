@@ -28,7 +28,7 @@
 //! # Incremental Document Highlighting & Bracket Matching
 //!
 //! ```
-//! use syntax::{DocumentHighlight, SyntaxSet, brackets_around, match_bracket};
+//! use syntax::{DocumentHighlight, SyntaxSet};
 //!
 //! let set = SyntaxSet::builtin();
 //! let fero = set.find_by_name("fero").unwrap();
@@ -42,9 +42,9 @@
 //! ];
 //! let doc = DocumentHighlight::new(&hl, lines.as_slice());
 //! // Opening `{` on line 0 col 10 matches closing `}` on line 3 col 0.
-//! assert_eq!(match_bracket(lines.as_slice(), &doc, 0, 10), Some((3, 0)));
+//! assert_eq!(doc.match_bracket(lines.as_slice(), 0, 10), Some((3, 0)));
 //! // Cursor inside `call(1, 2)` finds the enclosing `(...)`.
-//! assert_eq!(brackets_around(lines.as_slice(), &doc, 2, 10), Some(((2, 8), (2, 13))));
+//! assert_eq!(doc.brackets_around(lines.as_slice(), 2, 10), Some(((2, 8), (2, 13))));
 //! ```
 //!
 //! # Language Injection
@@ -103,7 +103,6 @@ pub use self::{
     derive::Syntax,
     engine::{
         DEFAULT_MAX_LINE_LEN, DocumentHighlight, Highlighter, LineSource, LineState, SyntaxSet,
-        brackets_around, is_name_at, match_bracket,
     },
     error::SyntaxError,
     grammar::{

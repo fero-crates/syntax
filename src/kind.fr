@@ -227,7 +227,7 @@ impl HighlightKind {
     }
 
     /// Returns `true` if this token kind can represent an identifier or name
-    /// (suitable for go-to-definition, rename, and `is_name_at` queries).
+    /// (suitable for go-to-definition, rename, and [`Token::is_name_at`] queries).
     ///
     /// # Examples
     ///
@@ -297,6 +297,58 @@ impl Token {
     pub fn slice<'a>(&self, line: &'a str) -> &'a str {
         &line[self.start..self.end]
     }
+
+    /// Returns `true` if `byte_in_line` points at an identifier character whose
+    /// highlight kind in `tokens` represents a name (not a keyword, literal,
+    /// operator, comment, or string).
+    ///
+    /// Directly powers editor features such as go-to-definition, hover, and
+    /// symbol highlight-under-cursor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use syntax::{LineState, SyntaxSet, Token};
+    ///
+    /// let set = SyntaxSet::builtin();
+    /// let fero = set.find_by_extension("fr").unwrap();
+    /// let hl = set.highlighter(fero);
+    /// let line = "let count = compute(foo);";
+    /// let (toks, _) = hl.highlight_line(&LineState::root(), line);
+    ///
+    /// assert!(!Token::is_name_at(line, &toks, 0)); // `let` keyword
+    /// assert!(Token::is_name_at(line, &toks, 4)); // `count` identifier
+    /// assert!(Token::is_name_at(line, &toks, 12)); // `compute` function
+    /// ```
+    pub fn is_name_at(line: &str, tokens: &[Token], byte_in_line: usize) -> bool {
+        if byte_in_line >= line.len() || !line.is_char_boundary(byte_in_line) {
+            return false;
+        }
+        let Some(ch) = line[byte_in_line..].chars().next() else {
+            return false;
+        };
+        if !(ch.is_alphanumeric() || ch == '_') {
+            return false;
+        }
+        kind_at_in_tokens(tokens, byte_in_line).is_name()
+    }
+}
+
+pub(crate) fn kind_at_in_tokens(tokens: &[Token], byte_in_line: usize) -> HighlightKind {
+    let mut lo = 0usize;
+    let mut hi = tokens.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let tok = tokens[mid];
+        if byte_in_line < tok.start {
+            hi = mid;
+        } else if byte_in_line >= tok.end {
+            lo = mid + 1;
+        } else {
+            return tok.kind;
+        }
+    }
+    HighlightKind::Plain
 }
 
 /// Semantic category of an outline symbol extracted by a grammar.
