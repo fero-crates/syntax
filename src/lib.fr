@@ -200,4 +200,180 @@ mod tests {
         let err = derive::syntax_derive(&TypeInfo::of::<MissingAttr>()).unwrap_err();
         assert!(err.msg.contains("#[syntax(path ="));
     }
+
+    struct ChunkedLines {
+        lines: Vec<Vec<String>>,
+    }
+
+    impl LineSource for ChunkedLines {
+        fn line_count(&self) -> usize {
+            self.lines.len()
+        }
+
+        fn line_chunks<'a>(&'a self, line: usize, emit: &mut dyn FnMut(&'a str) -> bool) {
+            for chunk in self.lines[line].iter() {
+                if !emit(chunk.as_str()) {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn document_highlight_sync_updates_shifted_lines_without_false_convergence() {
+        let set = SyntaxSet::builtin();
+        let fero = set.find_by_extension("fr").unwrap();
+        let hl = set.highlighter(fero);
+
+        let initial = vec![
+            "fn alpha() {}",
+            "let a = 1;",
+            "let b = \"hello\";",
+            "// comment",
+        ];
+        let mut doc = DocumentHighlight::new(&hl, initial.as_slice());
+
+        // Insert a new line at index 1 (all lines still end in root state).
+        let inserted = vec![
+            "fn alpha() {}",
+            "const EXTRA: i32 = 42;",
+            "let a = 1;",
+            "let b = \"hello\";",
+            "// comment",
+        ];
+        doc.update_line(&hl, inserted.as_slice(), 1);
+        let fresh_ins = DocumentHighlight::new(&hl, inserted.as_slice());
+        assert_eq!(doc.len(), fresh_ins.len());
+        for i in 0..inserted.len() {
+            assert_eq!(doc.line_tokens(i), fresh_ins.line_tokens(i));
+        }
+
+        // Delete line 1 again; shifted trailing lines must match fresh tokens.
+        doc.sync(&hl, initial.as_slice(), 1);
+        let fresh_del = DocumentHighlight::new(&hl, initial.as_slice());
+        assert_eq!(doc.len(), fresh_del.len());
+        for i in 0..initial.len() {
+            assert_eq!(doc.line_tokens(i), fresh_del.line_tokens(i));
+        }
+    }
+
+    #[test]
+    fn multi_chunk_line_source_emits_tail_fallback_and_strips_line_endings() {
+        let set = SyntaxSet::builtin();
+        let fero = set.find_by_extension("fr").unwrap();
+        let hl = set.highlighter(fero).with_max_line_len(10);
+
+        let src = ChunkedLines {
+            lines: vec![
+                // 29 bytes before `\r\n`, split across chunks; block comment stays open past cap.
+                vec![
+                    "/* com".to_string(),
+                    "ment continues past cap\r\n".to_string(),
+                ],
+                // Single-chunk line whose length equals `max_line_len` with trailing `\r\n`.
+                vec!["let x = 1;\r\n".to_string()],
+            ],
+        };
+
+        let doc = DocumentHighlight::new(&hl, &src);
+
+        // Line 0: stripped length is 29 ("/* comment continues past cap").
+        let toks0 = doc.line_tokens(0);
+        assert!(!toks0.is_empty());
+        assert_eq!(toks0.last().unwrap().end, 29);
+        assert_eq!(doc.kind_at(0, 20), HighlightKind::Comment);
+
+        // Line 1: trailing `\r\n` must be stripped even though raw len >= max_line_len.
+        let toks1 = doc.line_tokens(1);
+        assert!(!toks1.is_empty());
+        assert_eq!(toks1.last().unwrap().end, 10);
+    }
+
+    #[test]
+    fn syntax_set_add_grammar_override_removes_stale_keys() {
+        let g1 = Grammar::from_toml(
+            r#"
+name = "OldLang"
+id = "custom"
+extensions = ["oldext"]
+aliases = ["oldalias"]
+
+[contexts.main]
+rules = []
+"#,
+        )
+        .unwrap();
+
+        let g2 = Grammar::from_toml(
+            r#"
+name = "NewLang"
+id = "custom"
+extensions = ["newext"]
+aliases = ["newalias"]
+
+[contexts.main]
+rules = []
+"#,
+        )
+        .unwrap();
+
+        let mut set = SyntaxSet::new();
+        set.add_grammar(g1);
+        assert!(set.find_by_name("OldLang").is_some());
+        assert!(set.find_by_name("oldalias").is_some());
+        assert!(set.find_by_extension("oldext").is_some());
+
+        set.add_grammar(g2);
+        assert!(set.find_by_name("OldLang").is_none());
+        assert!(set.find_by_name("oldalias").is_none());
+        assert!(set.find_by_extension("oldext").is_none());
+        assert_eq!(set.find_by_name("NewLang").unwrap().id(), "custom");
+        assert_eq!(set.find_by_name("newalias").unwrap().id(), "custom");
+        assert_eq!(set.find_by_extension("newext").unwrap().id(), "custom");
+    }
+
+    #[test]
+    fn non_ascii_and_multibyte_bracket_matching() {
+        let g = Grammar::from_toml(
+            r#"
+name = "BracketLang"
+id = "bracketlang"
+brackets = [["「", "」"], ["{%", "%}"]]
+
+[contexts.main]
+rules = [
+  { match = "\"[^\"]*\"", scope = "string" },
+]
+"#,
+        )
+        .unwrap();
+        let hl = Highlighter::new(&g);
+
+        let lines = vec!["「你好 \"」\" 世界」", "{% outer {% inner %} end %}"];
+        let doc = DocumentHighlight::new(&hl, lines.as_slice());
+
+        // Non-ASCII `「` (byte 0) matches closing `」` at byte 21 (skipping `"」"` in string).
+        let close_pos = lines[0].rfind('」').unwrap();
+        assert_eq!(doc.match_bracket(lines.as_slice(), 0, 0), Some((0, close_pos)));
+        assert_eq!(doc.match_bracket(lines.as_slice(), 0, close_pos), Some((0, 0)));
+        assert_eq!(
+            doc.brackets_around(lines.as_slice(), 0, 6),
+            Some(((0, 0), (0, close_pos)))
+        );
+
+        // Multi-byte `{%` / `%}` nested pair matching.
+        let outer_close = lines[1].rfind("%}").unwrap();
+        let inner_open = lines[1].rfind("{%").unwrap();
+        let inner_close = lines[1].find("%}").unwrap();
+        assert_eq!(doc.match_bracket(lines.as_slice(), 1, 0), Some((1, outer_close)));
+        assert_eq!(doc.match_bracket(lines.as_slice(), 1, outer_close), Some((1, 0)));
+        assert_eq!(
+            doc.match_bracket(lines.as_slice(), 1, inner_open),
+            Some((1, inner_close))
+        );
+        assert_eq!(
+            doc.brackets_around(lines.as_slice(), 1, inner_open + 3),
+            Some(((1, inner_open), (1, inner_close)))
+        );
+    }
 }

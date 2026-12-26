@@ -41,6 +41,11 @@ jobs:
         run: |
           fero check --all-targets -D warnings
           fero test --check -D warnings
+          fero bench --no-run --check -D warnings
+
+      - name: Check js-wasm32
+        if: runner.os != 'Windows'
+        run: fero check --target js-wasm32 -D warnings
 
       - name: Check docs
         run: fero doc --no-deps -D warnings

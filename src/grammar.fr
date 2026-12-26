@@ -401,6 +401,14 @@ impl Grammar {
     ///
     /// Regex compilation is deferred until the grammar is first used to
     /// highlight a line.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic immediately, but lazily compiling an invalid manually
+    /// constructed [`GrammarSpec`] (missing `"main"`, unknown context target,
+    /// invalid regex, or more than `u16::MAX` contexts) will panic on first
+    /// highlight. Built-in grammars and `#[derive(Syntax)]` grammars are
+    /// validated up front.
     pub fn from_spec(spec: &'static GrammarSpec) -> Grammar {
         Grammar {
             inner: Arc::new(GrammarInner {
@@ -547,6 +555,16 @@ impl Grammar {
 // ---------------------------------------------------------------------------
 
 fn compile_static_spec(spec: &'static GrammarSpec) -> Result<CompiledGrammar, SyntaxError> {
+    if spec.contexts.len() > u16::MAX as usize {
+        return Err(SyntaxError::invalid(
+            format!(
+            "grammar `{}` defines {} contexts (maximum is {})",
+            spec.id,
+            spec.contexts.len(),
+            u16::MAX
+        ),
+        ));
+    }
     let mut name_to_idx: HashMap<&str, u16> = HashMap::new();
     let mut ordered: Vec<&ContextSpec> = Vec::with_capacity(spec.contexts.len());
 
@@ -680,6 +698,16 @@ fn compile_static_spec(spec: &'static GrammarSpec) -> Result<CompiledGrammar, Sy
 pub(crate) fn compile_parsed_grammar(
     parsed: &ParsedGrammar,
 ) -> Result<CompiledGrammar, SyntaxError> {
+    if parsed.contexts.len() > u16::MAX as usize {
+        return Err(SyntaxError::invalid(
+            format!(
+            "grammar `{}` defines {} contexts (maximum is {})",
+            parsed.id,
+            parsed.contexts.len(),
+            u16::MAX
+        ),
+        ));
+    }
     let mut name_to_idx: HashMap<&str, u16> = HashMap::new();
     for (idx, ctx) in parsed.contexts.iter().enumerate() {
         name_to_idx.insert(ctx.name.as_str(), idx as u16);

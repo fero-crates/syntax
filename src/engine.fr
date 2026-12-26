@@ -22,9 +22,8 @@ use crate::{
 /// borrows it directly with zero copying and zero allocation; only lines that
 /// span multiple segments are stitched internally into a reusable buffer.
 ///
-/// Returning `false` from `emit` requests an early stop (for example when a
-/// minified line exceeds [`Highlighter::max_line_len`]), allowing implementors
-/// to skip iterating the remaining chunks.
+/// Returning `false` from `emit` requests an early stop, allowing implementors
+/// to skip iterating any remaining chunks.
 pub trait LineSource {
     /// Returns the total number of lines in the document.
     fn line_count(&self) -> usize;
@@ -87,67 +86,123 @@ impl<T: LineSource + ?Sized> LineSource for &T {
     }
 }
 
-#[inline]
-fn strip_line_ending(s: &str) -> &str {
-    let s = s.strip_suffix('\n').unwrap_or(s);
-    s.strip_suffix('\r').unwrap_or(s)
-}
-
 /// Reads `line` from `lines` with zero copying when it lives in a single chunk,
 /// stitching multi-chunk lines into `scratch` only when necessary.
 ///
-/// When `max_bytes` is `Some(cap)`, iteration stops early once at least `cap`
-/// bytes have been collected (never copying huge minified tails into
-/// `scratch`).
+/// Returns `(prefix, stripped_total_len)`. When `max_bytes` is `Some(cap)`,
+/// `scratch` stores at most `cap` bytes (never copying huge minified tails into
+/// `scratch`), while `stripped_total_len` still reflects the full line length
+/// after stripping any trailing `\r\n`, `\n`, or `\r`.
 fn read_line_source<'a, L: LineSource + ?Sized>(
     lines: &'a L,
     line: usize,
     scratch: &'a mut String,
     max_bytes: Option<usize>,
-) -> &'a str {
+) -> (&'a str, usize) {
     let mut first: Option<&'a str> = None;
     let mut stitched = false;
-    let mut truncated = false;
+    let mut capped = false;
+    let mut total_len: usize = 0;
+    let mut prev_byte: u8 = 0;
+    let mut last_byte: u8 = 0;
+
     lines.line_chunks(line, &mut |chunk: &'a str| -> bool {
         if chunk.is_empty() {
             return true;
         }
-        let collected = if !stitched {
-            match first {
-                None => {
-                    first = Some(chunk);
-                    chunk.len()
-                }
-                Some(prev) => {
-                    scratch.clear();
-                    scratch.push_str(prev);
-                    scratch.push_str(chunk);
-                    stitched = true;
-                    scratch.len()
-                }
-            }
+        let cb = chunk.as_bytes();
+        if cb.len() >= 2 {
+            prev_byte = cb[cb.len() - 2];
+            last_byte = cb[cb.len() - 1];
         } else {
-            scratch.push_str(chunk);
-            scratch.len()
-        };
-        if let Some(cap) = max_bytes {
-            if collected >= cap {
-                truncated = true;
-                return false;
+            prev_byte = last_byte;
+            last_byte = cb[0];
+        }
+        total_len += cb.len();
+
+        if !capped {
+            if !stitched {
+                match first {
+                    None => {
+                        first = Some(chunk);
+                        if let Some(cap) = max_bytes {
+                            if chunk.len() >= cap {
+                                capped = true;
+                            }
+                        }
+                    }
+                    Some(prev) => {
+                        scratch.clear();
+                        scratch.push_str(prev);
+                        if let Some(cap) = max_bytes {
+                            if scratch.len() >= cap {
+                                capped = true;
+                            } else {
+                                let need = cap - scratch.len();
+                                if chunk.len() > need {
+                                    let cut = clamp_char_boundary(chunk, need);
+                                    scratch.push_str(&chunk[..cut]);
+                                    capped = true;
+                                } else {
+                                    scratch.push_str(chunk);
+                                    if scratch.len() >= cap {
+                                        capped = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            scratch.push_str(chunk);
+                        }
+                        stitched = true;
+                    }
+                }
+            } else if let Some(cap) = max_bytes {
+                if scratch.len() >= cap {
+                    capped = true;
+                } else {
+                    let need = cap - scratch.len();
+                    if chunk.len() > need {
+                        let cut = clamp_char_boundary(chunk, need);
+                        scratch.push_str(&chunk[..cut]);
+                        capped = true;
+                    } else {
+                        scratch.push_str(chunk);
+                        if scratch.len() >= cap {
+                            capped = true;
+                        }
+                    }
+                }
+            } else {
+                scratch.push_str(chunk);
             }
         }
-        true
+        !capped
     });
+
+    let strip_bytes = if total_len >= 1 && last_byte == b'\n' {
+        if total_len >= 2 && prev_byte == b'\r' {
+            2
+        } else {
+            1
+        }
+    } else if total_len >= 1 && last_byte == b'\r' {
+        1
+    } else {
+        0
+    };
+    let stripped_total = total_len - strip_bytes;
+
     let raw = if stitched {
         scratch.as_str()
     } else {
         first.unwrap_or("")
     };
-    if truncated {
-        raw
+    let prefix = if stripped_total < raw.len() {
+        &raw[..stripped_total]
     } else {
-        strip_line_ending(raw)
-    }
+        raw
+    };
+    (prefix, stripped_total)
 }
 
 /// Default maximum line length (in bytes) actively tokenized before the tail
@@ -310,6 +365,8 @@ impl SyntaxSet {
         let id_key = grammar.id().to_ascii_lowercase();
         let slot = match self.by_id.get(&id_key) {
             Some(&existing) => {
+                self.by_name.retain(|_, slot_idx| *slot_idx != existing);
+                self.by_ext.retain(|_, slot_idx| *slot_idx != existing);
                 self.grammars[existing] = grammar;
                 existing
             }
@@ -536,13 +593,37 @@ impl<'a> Highlighter<'a> {
     /// Highlights a single source line starting from `state`, returning the
     /// line's coalesced [`Token`]s and the outgoing [`LineState`] for the next
     /// line.
+    ///
+    /// # Panics
+    ///
+    /// Panics on first use if the root or an injected grammar was created via
+    /// [`Grammar::from_spec`] with an invalid [`GrammarSpec`](crate::GrammarSpec)
+    /// (for example, a missing `"main"` context, unknown context target, or
+    /// invalid regular expression). Grammars created via [`Grammar::from_toml`],
+    /// [`Grammar::from_file`], `#[derive(Syntax)]`, or [`SyntaxSet::builtin`]
+    /// are pre-validated and never panic here.
     pub fn highlight_line(&self, state: &LineState, line: &str) -> (Vec<Token>, LineState) {
         let mut no_syms: Option<&mut Vec<Symbol>> = None;
-        self.highlight_line_internal(state, line, 0, &mut no_syms)
+        self.highlight_line_internal(state, line, line.len(), 0, &mut no_syms)
+    }
+
+    fn highlight_line_with_total_len(
+        &self,
+        state: &LineState,
+        line: &str,
+        total_len: usize,
+    ) -> (Vec<Token>, LineState) {
+        let mut no_syms: Option<&mut Vec<Symbol>> = None;
+        self.highlight_line_internal(state, line, total_len, 0, &mut no_syms)
     }
 
     /// Highlights a single source line and appends any outline [`Symbol`]s
     /// discovered on `line_idx` into `symbols`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on first use if the root or an injected grammar was created via
+    /// [`Grammar::from_spec`] with an invalid [`GrammarSpec`](crate::GrammarSpec).
     pub fn highlight_line_with_symbols(
         &self,
         state: &LineState,
@@ -551,7 +632,7 @@ impl<'a> Highlighter<'a> {
         symbols: &mut Vec<Symbol>,
     ) -> (Vec<Token>, LineState) {
         let mut syms = Some(symbols);
-        self.highlight_line_internal(state, line, line_idx, &mut syms)
+        self.highlight_line_internal(state, line, line.len(), line_idx, &mut syms)
     }
 
     /// Highlights an entire [`LineSource`] (such as `&[&str]`, `Vec<String>`,
@@ -581,8 +662,10 @@ impl<'a> Highlighter<'a> {
         let cap = Some(self.max_line_len);
         let n = lines.line_count();
         for line_idx in 0..n {
-            let line = read_line_source(lines, line_idx, &mut scratch, cap);
-            let (_, next) = self.highlight_line_with_symbols(&state, line, line_idx, &mut symbols);
+            let (line, total_len) = read_line_source(lines, line_idx, &mut scratch, cap);
+            let mut syms = Some(&mut symbols);
+            let (_, next) =
+                self.highlight_line_internal(&state, line, total_len, line_idx, &mut syms);
             state = next;
         }
         symbols
@@ -592,12 +675,13 @@ impl<'a> Highlighter<'a> {
         &self,
         initial_state: &LineState,
         line: &str,
+        total_len: usize,
         line_idx: usize,
         symbols: &mut Option<&mut Vec<Symbol>>,
     ) -> (Vec<Token>, LineState) {
         let mut state = initial_state.clone();
         let mut tokens: Vec<Token> = Vec::new();
-        if line.is_empty() {
+        if total_len == 0 {
             return (tokens, state);
         }
 
@@ -929,13 +1013,13 @@ impl<'a> Highlighter<'a> {
         }
 
         // Emit any remainder past `max_line_len` with the active default scope.
-        if scan_end < line.len() {
+        if scan_end < total_len {
             let (grammar_slot, ctx_id, fallback_scope) = state.active_location();
             let tail_scope = self
                 .resolve_grammar(grammar_slot)
                 .and_then(|g| g.compiled().contexts.get(ctx_id as usize))
                 .map_or(fallback_scope, |c| c.default_scope);
-            push_token(&mut tokens, scan_end, line.len(), tail_scope);
+            push_token(&mut tokens, scan_end, total_len, tail_scope);
         }
 
         (tokens, state)
@@ -962,6 +1046,17 @@ fn next_char_boundary(s: &str, pos: usize) -> usize {
         next += 1;
     }
     next
+}
+
+fn prev_char_boundary(s: &str, pos: usize) -> usize {
+    if pos == 0 {
+        return 0;
+    }
+    let mut prev = pos - 1;
+    while prev > 0 && !s.is_char_boundary(prev) {
+        prev -= 1;
+    }
+    prev
 }
 
 fn push_token(tokens: &mut Vec<Token>, start: usize, end: usize, kind: HighlightKind) {
@@ -1087,24 +1182,26 @@ fn expand_capture_end(template: &str, caps: &Captures<'_>) -> String {
 pub struct DocumentHighlight {
     tokens: Vec<Vec<Token>>,
     end_states: Vec<LineState>,
-    brackets: Vec<(u8, u8)>,
+    brackets: Vec<(String, String)>,
 }
 
-fn default_ascii_brackets() -> Vec<(u8, u8)> {
-    vec![(b'(', b')'), (b'[', b']'), (b'{', b'}')]
+fn default_brackets() -> Vec<(String, String)> {
+    vec![
+        ("(".to_string(), ")".to_string()),
+        ("[".to_string(), "]".to_string()),
+        ("{".to_string(), "}".to_string()),
+    ]
 }
 
-fn extract_ascii_brackets(grammar: &Grammar) -> Vec<(u8, u8)> {
+fn extract_brackets(grammar: &Grammar) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for (open, close) in grammar.brackets().into_iter() {
-        let ob = open.as_bytes();
-        let cb = close.as_bytes();
-        if ob.len() == 1 && cb.len() == 1 {
-            pairs.push((ob[0], cb[0]));
+        if !open.is_empty() && !close.is_empty() {
+            pairs.push((open.to_string(), close.to_string()));
         }
     }
     if pairs.is_empty() {
-        default_ascii_brackets()
+        default_brackets()
     } else {
         pairs
     }
@@ -1117,7 +1214,7 @@ impl DocumentHighlight {
         DocumentHighlight {
             tokens: Vec::new(),
             end_states: Vec::new(),
-            brackets: default_ascii_brackets(),
+            brackets: default_brackets(),
         }
     }
 
@@ -1133,8 +1230,8 @@ impl DocumentHighlight {
         let mut scratch = String::new();
         let cap = Some(highlighter.max_line_len);
         for i in 0..count {
-            let line = read_line_source(lines, i, &mut scratch, cap);
-            let (toks, next) = highlighter.highlight_line(&state, line);
+            let (line, total_len) = read_line_source(lines, i, &mut scratch, cap);
+            let (toks, next) = highlighter.highlight_line_with_total_len(&state, line, total_len);
             tokens.push(toks);
             end_states.push(next.clone());
             state = next;
@@ -1142,7 +1239,7 @@ impl DocumentHighlight {
         DocumentHighlight {
             tokens,
             end_states,
-            brackets: extract_ascii_brackets(highlighter.grammar()),
+            brackets: extract_brackets(highlighter.grammar()),
         }
     }
 
@@ -1212,8 +1309,8 @@ impl DocumentHighlight {
         let mut i = edited_line;
         let mut updated = 0usize;
         while i < count {
-            let line = read_line_source(lines, i, &mut scratch, cap);
-            let (toks, next) = highlighter.highlight_line(&state, line);
+            let (line, total_len) = read_line_source(lines, i, &mut scratch, cap);
+            let (toks, next) = highlighter.highlight_line_with_total_len(&state, line, total_len);
             let unchanged = self.end_states[i] == next;
             self.tokens[i] = toks;
             self.end_states[i] = next.clone();
@@ -1286,8 +1383,8 @@ impl DocumentHighlight {
         let mut i = start;
         let mut updated = 0usize;
         while i < count {
-            let line = read_line_source(lines, i, &mut scratch, cap);
-            let (toks, next) = highlighter.highlight_line(&state, line);
+            let (line, total_len) = read_line_source(lines, i, &mut scratch, cap);
+            let (toks, next) = highlighter.highlight_line_with_total_len(&state, line, total_len);
             let unchanged = i >= new_end && self.end_states[i] == next;
             self.tokens[i] = toks;
             self.end_states[i] = next.clone();
@@ -1302,14 +1399,15 @@ impl DocumentHighlight {
     }
 
     /// Synchronizes the cache against `lines` starting at `dirty_from`,
-    /// resizing if the line count changed.
+    /// re-highlighting every line from `dirty_from` to the end and resizing
+    /// if the line count changed.
     pub fn sync<L: LineSource + ?Sized>(
         &mut self,
         highlighter: &Highlighter<'_>,
         lines: &L,
         dirty_from: usize,
     ) -> usize {
-        self.brackets = extract_ascii_brackets(highlighter.grammar());
+        self.brackets = extract_brackets(highlighter.grammar());
         let count = lines.line_count();
         let start = dirty_from.min(count).min(self.tokens.len());
         let old_len = self.tokens.len();
@@ -1327,15 +1425,11 @@ impl DocumentHighlight {
         let mut i = start;
         let mut updated = 0usize;
         while i < count {
-            let line = read_line_source(lines, i, &mut scratch, cap);
-            let (toks, next) = highlighter.highlight_line(&state, line);
-            let unchanged = i < old_len && i > start && self.end_states[i] == next;
+            let (line, total_len) = read_line_source(lines, i, &mut scratch, cap);
+            let (toks, next) = highlighter.highlight_line_with_total_len(&state, line, total_len);
             self.tokens[i] = toks;
             self.end_states[i] = next.clone();
             updated += 1;
-            if unchanged {
-                break;
-            }
             state = next;
             i += 1;
         }
@@ -1354,7 +1448,7 @@ impl DocumentHighlight {
             return false;
         }
         let mut scratch = String::new();
-        let line_str = read_line_source(lines, line, &mut scratch, None);
+        let (line_str, _) = read_line_source(lines, line, &mut scratch, None);
         Token::is_name_at(line_str, self.line_tokens(line), byte_in_line)
     }
 
@@ -1376,36 +1470,55 @@ impl DocumentHighlight {
             return None;
         }
         let mut scratch = String::new();
-        let start_line_str = read_line_source(lines, line, &mut scratch, None);
-        if byte_in_line >= start_line_str.len() {
-            return None;
-        }
-        if self.kind_at(line, byte_in_line).is_comment_or_string() {
-            return None;
-        }
+        let bracket_hit = {
+            let (start_line_str, _) = read_line_source(lines, line, &mut scratch, None);
+            if byte_in_line >= start_line_str.len()
+                || !start_line_str.is_char_boundary(byte_in_line)
+            {
+                return None;
+            }
+            if self.kind_at(line, byte_in_line).is_comment_or_string() {
+                return None;
+            }
+            let rest = &start_line_str[byte_in_line..];
+            if let Some((open, close)) = match_open_prefix(self.brackets.as_slice(), rest) {
+                Some((open, close, true))
+            } else {
+                match_close_prefix(self.brackets.as_slice(), rest)
+                    .map(|(open, close)| (open, close, false))
+            }
+        };
 
-        let b = start_line_str.as_bytes()[byte_in_line];
-        if let Some(close) = find_open_pair(self.brackets.as_slice(), b) {
+        let Some((open, close, is_open)) = bracket_hit else {
+            return None;
+        };
+
+        if is_open {
             // Scan forward for matching `close`.
             let mut depth: usize = 1;
             let mut l = line;
-            let mut col = byte_in_line + 1;
+            let mut col = byte_in_line + open.len();
             while l < count {
-                let line_str = read_line_source(lines, l, &mut scratch, None);
-                let bytes = line_str.as_bytes();
-                while col < bytes.len() {
-                    let cur = bytes[col];
-                    if (cur == b || cur == close) && !self.kind_at(l, col).is_comment_or_string() {
-                        if cur == b {
-                            depth += 1;
-                        } else {
-                            depth -= 1;
-                            if depth == 0 {
-                                return Some((l, col));
-                            }
-                        }
+                let (line_str, _) = read_line_source(lines, l, &mut scratch, None);
+                while col < line_str.len() {
+                    let rest = &line_str[col..];
+                    if open != close
+                        && rest.starts_with(open)
+                        && !self.kind_at(l, col).is_comment_or_string()
+                    {
+                        depth += 1;
+                        col += open.len();
+                        continue;
                     }
-                    col += 1;
+                    if rest.starts_with(close) && !self.kind_at(l, col).is_comment_or_string() {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((l, col));
+                        }
+                        col += close.len();
+                        continue;
+                    }
+                    col = next_char_boundary(line_str, col);
                 }
                 l += 1;
                 col = 0;
@@ -1413,38 +1526,41 @@ impl DocumentHighlight {
             return None;
         }
 
-        if let Some(open) = find_close_pair(self.brackets.as_slice(), b) {
-            // Scan backward for matching `open`.
-            let mut depth: usize = 1;
-            let mut l = line;
-            let mut col = byte_in_line;
-            loop {
-                let line_str = read_line_source(lines, l, &mut scratch, None);
-                let bytes = line_str.as_bytes();
-                while col > 0 {
-                    col -= 1;
-                    let cur = bytes[col];
-                    if (cur == open || cur == b) && !self.kind_at(l, col).is_comment_or_string() {
-                        if cur == b {
-                            depth += 1;
-                        } else {
-                            depth -= 1;
-                            if depth == 0 {
-                                return Some((l, col));
-                            }
-                        }
+        // Scan backward for matching `open`.
+        let mut depth: usize = 1;
+        let mut l = line;
+        let mut col = byte_in_line;
+        loop {
+            let (line_str, _) = read_line_source(lines, l, &mut scratch, None);
+            while col > 0 {
+                let prefix = &line_str[..col];
+                if open != close && prefix.ends_with(close) {
+                    let start = col - close.len();
+                    if !self.kind_at(l, start).is_comment_or_string() {
+                        depth += 1;
+                        col = start;
+                        continue;
                     }
                 }
-                if l == 0 {
-                    break;
+                if prefix.ends_with(open) {
+                    let start = col - open.len();
+                    if !self.kind_at(l, start).is_comment_or_string() {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((l, start));
+                        }
+                        col = start;
+                        continue;
+                    }
                 }
-                l -= 1;
-                let prev = read_line_source(lines, l, &mut scratch, None);
-                col = prev.len();
+                col = prev_char_boundary(line_str, col);
             }
-            return None;
+            if l == 0 {
+                break;
+            }
+            l -= 1;
+            col = read_line_source(lines, l, &mut scratch, None).0.len();
         }
-
         None
     }
 
@@ -1466,52 +1582,59 @@ impl DocumentHighlight {
         }
         let mut scratch = String::new();
         let mut l = line;
-        let first_len = read_line_source(lines, line, &mut scratch, None).len();
-        let mut col = byte_in_line.min(first_len);
-        let mut close_stack: Vec<u8> = Vec::new();
+        let mut col = {
+            let (line_str, _) = read_line_source(lines, line, &mut scratch, None);
+            clamp_char_boundary(line_str, byte_in_line)
+        };
+        let mut close_stack: Vec<usize> = Vec::new();
 
         loop {
             let mut found_open: Option<usize> = None;
             {
-                let line_str = read_line_source(lines, l, &mut scratch, None);
-                let bytes = line_str.as_bytes();
+                let (line_str, _) = read_line_source(lines, l, &mut scratch, None);
                 while col > 0 {
-                    col -= 1;
-                    let cur = bytes[col];
-                    let is_close = find_close_pair(self.brackets.as_slice(), cur).is_some();
-                    let expected_close = find_open_pair(self.brackets.as_slice(), cur);
-                    if !is_close && expected_close.is_none() {
-                        continue;
-                    }
-                    if self.kind_at(l, col).is_comment_or_string() {
-                        continue;
-                    }
-                    if let Some(want_close) = expected_close {
-                        if let Some(&top) = close_stack.last() {
-                            if top == want_close {
-                                close_stack.pop();
-                                continue;
-                            }
-                            // Recover gracefully if an unmatched closer sat inside.
-                            let mut found_idx = None;
-                            let mut k = close_stack.len();
-                            while k > 0 {
-                                k -= 1;
-                                if close_stack[k] == want_close {
-                                    found_idx = Some(k);
-                                    break;
+                    let prefix = &line_str[..col];
+                    if let Some((pair_idx, is_open, tok_len)) =
+                        match_ending_bracket(self.brackets.as_slice(), prefix)
+                    {
+                        let start = col - tok_len;
+                        if self.kind_at(l, start).is_comment_or_string() {
+                            col = prev_char_boundary(line_str, col);
+                            continue;
+                        }
+                        if is_open {
+                            if let Some(&top) = close_stack.last() {
+                                if top == pair_idx {
+                                    close_stack.pop();
+                                    col = start;
+                                    continue;
+                                }
+                                // Recover gracefully if an unmatched closer sat inside.
+                                let mut found_idx = None;
+                                let mut k = close_stack.len();
+                                while k > 0 {
+                                    k -= 1;
+                                    if close_stack[k] == pair_idx {
+                                        found_idx = Some(k);
+                                        break;
+                                    }
+                                }
+                                if let Some(idx) = found_idx {
+                                    close_stack.truncate(idx);
+                                    col = start;
+                                    continue;
                                 }
                             }
-                            if let Some(idx) = found_idx {
-                                close_stack.truncate(idx);
-                                continue;
-                            }
+                            found_open = Some(start);
+                            col = start;
+                            break;
+                        } else {
+                            close_stack.push(pair_idx);
+                            col = start;
+                            continue;
                         }
-                        found_open = Some(col);
-                        break;
-                    } else if is_close {
-                        close_stack.push(cur);
                     }
+                    col = prev_char_boundary(line_str, col);
                 }
             }
             if let Some(open_col) = found_open {
@@ -1526,27 +1649,63 @@ impl DocumentHighlight {
                 break;
             }
             l -= 1;
-            col = read_line_source(lines, l, &mut scratch, None).len();
+            col = read_line_source(lines, l, &mut scratch, None).0.len();
         }
 
         None
     }
 }
 
-fn find_open_pair(brackets: &[(u8, u8)], b: u8) -> Option<u8> {
-    for &(open, close) in brackets.iter() {
-        if open == b {
-            return Some(close);
+fn match_open_prefix<'a>(
+    brackets: &'a [(String, String)],
+    rest: &str,
+) -> Option<(&'a str, &'a str)> {
+    let mut best: Option<(&'a str, &'a str)> = None;
+    for (open, close) in brackets.iter() {
+        if rest.starts_with(open.as_str())
+            && best.map_or(true, |(b_open, _)| open.len() > b_open.len())
+        {
+            best = Some((open.as_str(), close.as_str()));
         }
     }
-    None
+    best
 }
 
-fn find_close_pair(brackets: &[(u8, u8)], b: u8) -> Option<u8> {
-    for &(open, close) in brackets.iter() {
-        if close == b {
-            return Some(open);
+fn match_close_prefix<'a>(
+    brackets: &'a [(String, String)],
+    rest: &str,
+) -> Option<(&'a str, &'a str)> {
+    let mut best: Option<(&'a str, &'a str)> = None;
+    for (open, close) in brackets.iter() {
+        if rest.starts_with(close.as_str())
+            && best.map_or(true, |(_, b_close)| close.len() > b_close.len())
+        {
+            best = Some((open.as_str(), close.as_str()));
         }
     }
-    None
+    best
+}
+
+fn match_ending_bracket(
+    brackets: &[(String, String)],
+    prefix: &str,
+) -> Option<(usize, bool, usize)> {
+    let mut best: Option<(usize, bool, usize)> = None;
+    for (idx, (open, close)) in brackets.iter().enumerate() {
+        if open != close {
+            if prefix.ends_with(open.as_str()) {
+                let len = open.len();
+                if best.map_or(true, |(_, _, b_len)| len > b_len) {
+                    best = Some((idx, true, len));
+                }
+            }
+            if prefix.ends_with(close.as_str()) {
+                let len = close.len();
+                if best.map_or(true, |(_, _, b_len)| len > b_len) {
+                    best = Some((idx, false, len));
+                }
+            }
+        }
+    }
+    best
 }

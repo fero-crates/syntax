@@ -1,0 +1,55 @@
+//! Compile-time `#[derive(Syntax)]` grammar embedding and runtime TOML grammar
+//! loading with `SyntaxSet`.
+
+use syntax::{Grammar, Highlighter, LineState, Syntax, SyntaxSet};
+
+#[derive(Syntax)]
+#[syntax(
+    source = "name = \"MiniLang\"\nid = \"minilang\"\nextensions = [\"mini\"]\nline_comment = \"#\"\n\n[contexts.main]\nrules = [\n  { match = \"#.*\", scope = \"comment\" },\n  { match = \"\\\"[^\\\"]*\\\"\", scope = \"string\" },\n  { match = \"\\\\b(fn)\\\\s+([a-zA-Z_][a-zA-Z0-9_]*)\", captures = { 1 = \"keyword\", 2 = \"function\" }, symbol = { capture = 2, kind = \"function\" } },\n  { match = \"\\\\b(let|return|if|else)\\\\b\", scope = \"keyword_control\" },\n  { match = \"\\\\b[0-9]+\\\\b\", scope = \"number\" },\n]\n"
+)]
+struct MiniLang;
+
+fn main() {
+    // 1. Compile-time embedded grammar (zero runtime TOML parsing).
+    let static_grammar = MiniLang::grammar();
+    let hl = Highlighter::new(&static_grammar);
+    let sample = "fn answer() # compute\nlet x = 42\nreturn \"ok\"";
+
+    println!("=== #[derive(Syntax)] ({}) ===", static_grammar.name());
+    let mut state = LineState::root();
+    for line in sample.split('\n') {
+        let (tokens, next) = hl.highlight_line(&state, line);
+        for tok in tokens.iter() {
+            println!("  [{:?}] {:?}", tok.kind, tok.slice(line));
+        }
+        state = next;
+    }
+
+    let outline = static_grammar.outline(sample);
+    println!("Outline symbols: {:?}", outline);
+
+    // 2. Registering a runtime-loaded grammar into a SyntaxSet.
+    let runtime_toml = r##"
+name = "ConfigKV"
+id = "configkv"
+extensions = ["kv"]
+
+[contexts.main]
+rules = [
+  { match = "^\\s*#.*", scope = "comment" },
+  { match = "^([a-z_]+)\\s*(=)\\s*(.*)$", captures = { 1 = "property", 2 = "operator", 3 = "string" } },
+]
+"##;
+    let runtime_grammar = Grammar::from_toml(runtime_toml).unwrap();
+    let mut set = SyntaxSet::new();
+    set.add_grammar(static_grammar);
+    set.add_grammar(runtime_grammar);
+
+    let kv = set.find_by_extension("kv").unwrap();
+    let kv_hl = set.highlighter(kv);
+    let (toks, _) = kv_hl.highlight_line(&LineState::root(), "host = localhost");
+    println!("\n=== Runtime TOML grammar ({}) ===", kv.name());
+    for tok in toks.iter() {
+        println!("  [{:?}] {:?}", tok.kind, tok.slice("host = localhost"));
+    }
+}

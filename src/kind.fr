@@ -284,6 +284,10 @@ impl Token {
     }
 
     /// Returns the length of this token in bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if overflow checks are enabled and `self.end < self.start`.
     pub const fn len(&self) -> usize {
         self.end - self.start
     }
@@ -294,6 +298,11 @@ impl Token {
     }
 
     /// Returns the text slice of `line` covered by this token.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.start > self.end`, `self.end > line.len()`, or either
+    /// offset is not a UTF-8 char boundary in `line`.
     pub fn slice<'a>(&self, line: &'a str) -> &'a str {
         &line[self.start..self.end]
     }

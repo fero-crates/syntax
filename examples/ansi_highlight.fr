@@ -1,0 +1,90 @@
+//! ANSI terminal syntax highlighter using built-in grammars, language
+//! injection, incremental document highlighting, bracket matching, and symbol
+//! outline extraction.
+
+use syntax::{DocumentHighlight, HighlightKind, SyntaxSet};
+
+fn ansi_color(kind: HighlightKind) -> &'static str {
+    match kind {
+        HighlightKind::Comment | HighlightKind::DocComment => "\x1b[90m",
+        HighlightKind::String | HighlightKind::Escape => "\x1b[32m",
+        HighlightKind::Number | HighlightKind::Constant => "\x1b[33m",
+        HighlightKind::Keyword | HighlightKind::KeywordControl => "\x1b[35m",
+        HighlightKind::Type | HighlightKind::Namespace => "\x1b[36m",
+        HighlightKind::Function | HighlightKind::Method | HighlightKind::Macro => "\x1b[34m",
+        HighlightKind::Heading => "\x1b[1;33m",
+        HighlightKind::Code => "\x1b[36m",
+        HighlightKind::DiffAdd => "\x1b[32m",
+        HighlightKind::DiffDelete => "\x1b[31m",
+        _ => "",
+    }
+}
+
+fn render_ansi(line: &str, tokens: &[syntax::Token]) -> String {
+    let mut out = String::new();
+    for tok in tokens.iter() {
+        let color = ansi_color(tok.kind);
+        if color.is_empty() {
+            out.push_str(tok.slice(line));
+        } else {
+            out.push_str(color);
+            out.push_str(tok.slice(line));
+            out.push_str("\x1b[0m");
+        }
+    }
+    out
+}
+
+fn main() {
+    let set = SyntaxSet::builtin();
+
+    // 1. Highlight a Markdown document with injected Fero code.
+    let md = set.find_by_extension("md").unwrap();
+    let md_hl = set.highlighter(md);
+    let md_lines = vec![
+        "# Fero Quickstart",
+        "",
+        "```fero",
+        "pub fn greet(name: &str) {",
+        "    println!(\"Hello, {}!\", name);",
+        "}",
+        "```",
+    ];
+    let md_doc = DocumentHighlight::new(&md_hl, md_lines.as_slice());
+
+    println!("=== Markdown with injected Fero ===");
+    for (i, line) in md_lines.iter().enumerate() {
+        println!("{:2} | {}", i + 1, render_ansi(line, md_doc.line_tokens(i)));
+    }
+
+    // 2. Incremental edit, bracket matching, and symbol outline on Fero source.
+    let fero = set.find_by_extension("fr").unwrap();
+    let fero_hl = set.highlighter(fero);
+    let mut code = vec![
+        "struct Counter {",
+        "    value: usize,",
+        "}",
+        "",
+        "fn increment(c: &mut Counter) {",
+        "    c.value += 1; // bump counter",
+        "}",
+    ];
+    let mut doc = DocumentHighlight::new(&fero_hl, code.as_slice());
+
+    code[5] = "    c.value += 2; // bump by two";
+    let rehighlighted = doc.update_line(&fero_hl, code.as_slice(), 5);
+    println!("\nIncremental edit re-highlighted {} line(s).", rehighlighted);
+
+    if let Some((close_line, close_col)) = doc.match_bracket(code.as_slice(), 4, 30) {
+        println!(
+            "Opening `{{` at (4, 30) matches closing `}}` at ({}, {}).",
+            close_line, close_col
+        );
+    }
+
+    let symbols = fero_hl.outline_lines(code.as_slice());
+    println!("\n=== Outline symbols ===");
+    for sym in symbols.iter() {
+        println!("  line {}: {:?} `{}`", sym.line + 1, sym.kind, sym.name);
+    }
+}
