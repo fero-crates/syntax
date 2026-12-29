@@ -23,12 +23,28 @@ static DQ_STRING_RULES: [RuleSpec; 2] = [
 
 static SQ_STRING_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"'", HighlightKind::String)];
 
-static TRIPLE_DQ_RULES: [RuleSpec; 2] = [
-    RuleSpec::simple(r#"\\."#, HighlightKind::Escape),
-    RuleSpec::pop(r#"""""#, HighlightKind::String),
+// Strings that end with their line. (In CSS a \\ at its end lets them go on.)
+static DQ_LINE_STRING_RULES: [RuleSpec; 3] = [
+    RuleSpec::simple(
+        r#"\\(?:[nrtbf\\"']|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)"#,
+        HighlightKind::Escape,
+    ),
+    RuleSpec::pop(r#"""#, HighlightKind::String),
+    RuleSpec::pop(r"$", HighlightKind::String),
 ];
 
-static TRIPLE_SQ_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"'''", HighlightKind::String)];
+static SQ_LINE_STRING_RULES: [RuleSpec; 2] = [
+    RuleSpec::pop(r"'", HighlightKind::String),
+    RuleSpec::pop(r"$", HighlightKind::String),
+];
+
+static TRIPLE_DQ_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r#"\\."#, HighlightKind::Escape),
+    // (Up to two more quotes at the end are text.)
+    RuleSpec::pop(r#""{3,5}"#, HighlightKind::String),
+];
+
+static TRIPLE_SQ_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"'{3,5}", HighlightKind::String)];
 
 static CSS_BLOCK_COMMENT_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"\*/", HighlightKind::Comment)];
 
@@ -110,12 +126,12 @@ static TOML_CTXS: [ContextSpec; 5] = [
     ContextSpec {
         name: "dq_string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
     },
     ContextSpec {
         name: "sq_string",
         default_scope: HighlightKind::String,
-        rules: &SQ_STRING_RULES,
+        rules: &SQ_LINE_STRING_RULES,
     },
 ];
 
@@ -175,7 +191,7 @@ static JSON_CTXS: [ContextSpec; 3] = [
     ContextSpec {
         name: "dq_string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
     },
 ];
 
@@ -205,7 +221,7 @@ static CAP_YAML_KEY: [CaptureScopeSpec; 2] = [
     },
 ];
 
-static YAML_MAIN_RULES: [RuleSpec; 11] = [
+static YAML_MAIN_RULES: [RuleSpec; 12] = [
     RuleSpec::simple(r"#.*", HighlightKind::Comment),
     RuleSpec::simple(r"^(?:---|\.\.\.)\s*$", HighlightKind::Punctuation),
     RuleSpec::push(r#"""#, HighlightKind::String, "dq_string"),
@@ -213,6 +229,12 @@ static YAML_MAIN_RULES: [RuleSpec; 11] = [
     RuleSpec::simple(r"[&*][a-zA-Z0-9_-]+", HighlightKind::Label),
     RuleSpec::simple(r"!!?[a-zA-Z0-9_/:.-]+", HighlightKind::Type),
     RuleSpec::captures(r"(?:^|\s)([a-zA-Z0-9_.-]+)(:)(?:\s|$)", &CAP_YAML_KEY),
+    // A plain scalar with quotes in it: they start no string.
+    RuleSpec::push(
+        r#"[^\s"'\[\]{},:&*!#|>%@`?-](?:[^\s"'\[\]{},:]|:[^\s"'\[\]{},]|\s+[^\s"'#\[\]{},:])*\s*["']"#,
+        HighlightKind::Plain,
+        "plain_scalar",
+    ),
     RuleSpec::simple(
         r"\b(?:true|false|null|yes|no|on|off|~)\b",
         HighlightKind::Constant,
@@ -225,9 +247,17 @@ static YAML_MAIN_RULES: [RuleSpec; 11] = [
     RuleSpec::simple(r"[,:|>-]", HighlightKind::Punctuation),
 ];
 
+// The rest of a plain scalar, to a comment, the next value or the line's end.
+static YAML_PLAIN_RULES: [RuleSpec; 4] = [
+    RuleSpec::pop(r"\s#.*", HighlightKind::Comment),
+    RuleSpec::pop(r"[\[\]{}]", HighlightKind::Bracket),
+    RuleSpec::pop(r",", HighlightKind::Punctuation),
+    RuleSpec::pop(r"$", HighlightKind::Plain),
+];
+
 static YAML_EXTS: [&str; 2] = ["yaml", "yml"];
 static YAML_ALIASES: [&str; 2] = ["yaml", "yml"];
-static YAML_CTXS: [ContextSpec; 3] = [
+static YAML_CTXS: [ContextSpec; 4] = [
     ContextSpec {
         name: "main",
         default_scope: HighlightKind::Plain,
@@ -242,6 +272,11 @@ static YAML_CTXS: [ContextSpec; 3] = [
         name: "sq_string",
         default_scope: HighlightKind::String,
         rules: &SQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "plain_scalar",
+        default_scope: HighlightKind::Plain,
+        rules: &YAML_PLAIN_RULES,
     },
 ];
 
@@ -322,12 +357,12 @@ static CSS_CTXS: [ContextSpec; 4] = [
     ContextSpec {
         name: "dq_string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
     },
     ContextSpec {
         name: "sq_string",
         default_scope: HighlightKind::String,
-        rules: &SQ_STRING_RULES,
+        rules: &SQ_LINE_STRING_RULES,
     },
 ];
 

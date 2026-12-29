@@ -43,6 +43,9 @@ pub enum ActionSpec {
     /// Replace the current context with the named context.
     Set(&'static str),
     /// Pop `n` contexts from the state stack (never pops below the root frame).
+    ///
+    /// A rule whose pattern ends with `$` also pops at the end of a line that
+    /// has nothing left to scan, as after a quote that is its last character.
     Pop(usize),
 }
 
@@ -83,6 +86,9 @@ pub struct RuleSpec {
     /// Context stack transition.
     pub action: ActionSpec,
     /// Optional dynamic closing delimiter template (e.g., `"\"\\1"`).
+    ///
+    /// A delimiter that is a word, such as a here-document's `EOF`, is not
+    /// found inside a longer word.
     pub capture_end: Option<&'static str>,
     /// Optional embedded-language injection.
     pub embed: EmbedSpec,

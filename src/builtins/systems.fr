@@ -96,6 +96,21 @@ static DQ_STRING_RULES: [RuleSpec; 2] = [
     RuleSpec::pop(r#"""#, HighlightKind::String),
 ];
 
+// Strings that end with their line, unless its last character is a \ (what
+// is left of a context at the end of a line goes on in the next one).
+static DQ_LINE_STRING_RULES: [RuleSpec; 4] = [
+    RuleSpec::push(r"\\$", HighlightKind::Escape, "string_goes_on"),
+    RuleSpec::simple(
+        r#"\\(?:[nrt0\\'"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|u[0-9a-fA-F]{4}|.)"#,
+        HighlightKind::Escape,
+    ),
+    RuleSpec::pop(r#"""#, HighlightKind::String),
+    RuleSpec::pop(r"$", HighlightKind::String),
+];
+
+// The start of the line after a \.
+static STRING_GOES_ON_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"^", HighlightKind::String)];
+
 static TRIPLE_DQ_STRING_RULES: [RuleSpec; 2] = [
     RuleSpec::simple(r"\\.", HighlightKind::Escape),
     RuleSpec::pop(r#"""""#, HighlightKind::String),
@@ -140,7 +155,11 @@ static FERO_MAIN_RULES: [RuleSpec; 29] = [
         r"b?'(?:\\(?:[nrt0\\'']|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\})|[^'\\])'",
         HighlightKind::String,
     ),
-    RuleSpec::simple(r"#!?\[[^\]]*\]", HighlightKind::Attribute),
+    // (A ] in a string or in [] of its own does not end it.)
+    RuleSpec::simple(
+        r#"#!?\[(?:[^\[\]"]|"(?:\\.|[^"\\])*"|\[(?:[^\]"]|"(?:\\.|[^"\\])*")*\])*\]"#,
+        HighlightKind::Attribute,
+    ),
     RuleSpec::symbol_rule(
         r"\b(fn)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
         &CAP_KW_FN,
@@ -342,7 +361,7 @@ static GO_MAIN_RULES: [RuleSpec; 20] = [
 static GO_RAW_STRING_RULES: [RuleSpec; 1] = [RuleSpec::pop(r"`", HighlightKind::String)];
 static GO_EXTS: [&str; 1] = ["go"];
 static GO_ALIASES: [&str; 2] = ["go", "golang"];
-static GO_CTXS: [ContextSpec; 4] = [
+static GO_CTXS: [ContextSpec; 5] = [
     ContextSpec {
         name: "main",
         default_scope: HighlightKind::Plain,
@@ -356,12 +375,17 @@ static GO_CTXS: [ContextSpec; 4] = [
     ContextSpec {
         name: "string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
     },
     ContextSpec {
         name: "raw_string",
         default_scope: HighlightKind::String,
         rules: &GO_RAW_STRING_RULES,
+    },
+    ContextSpec {
+        name: "string_goes_on",
+        default_scope: HighlightKind::String,
+        rules: &STRING_GOES_ON_RULES,
     },
 ];
 
@@ -380,8 +404,9 @@ pub(crate) static GO_SPEC: GrammarSpec = GrammarSpec {
 // 4. C
 // ---------------------------------------------------------------------------
 
-static C_MAIN_RULES: [RuleSpec; 18] = [
+static C_MAIN_RULES: [RuleSpec; 19] = [
     RuleSpec::simple(r"//.*", HighlightKind::Comment),
+    RuleSpec::simple(r"/\*\*/", HighlightKind::Comment),
     RuleSpec::push(r"/\*\*", HighlightKind::DocComment, "doc_block_comment"),
     RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
     RuleSpec::simple(r"^\s*#\s*[a-zA-Z_][a-zA-Z0-9_]*", HighlightKind::Macro),
@@ -433,7 +458,7 @@ static C_MAIN_RULES: [RuleSpec; 18] = [
 
 static C_EXTS: [&str; 2] = ["c", "h"];
 static C_ALIASES: [&str; 1] = ["c"];
-static C_CTXS: [ContextSpec; 4] = [
+static C_CTXS: [ContextSpec; 5] = [
     ContextSpec {
         name: "main",
         default_scope: HighlightKind::Plain,
@@ -452,7 +477,12 @@ static C_CTXS: [ContextSpec; 4] = [
     ContextSpec {
         name: "string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
+    },
+    ContextSpec {
+        name: "string_goes_on",
+        default_scope: HighlightKind::String,
+        rules: &STRING_GOES_ON_RULES,
     },
 ];
 
@@ -471,9 +501,10 @@ pub(crate) static C_SPEC: GrammarSpec = GrammarSpec {
 // 5. C++
 // ---------------------------------------------------------------------------
 
-static CPP_MAIN_RULES: [RuleSpec; 23] = [
+static CPP_MAIN_RULES: [RuleSpec; 24] = [
     RuleSpec::simple(r"///.*", HighlightKind::DocComment),
     RuleSpec::simple(r"//.*", HighlightKind::Comment),
+    RuleSpec::simple(r"/\*\*/", HighlightKind::Comment),
     RuleSpec::push(r"/\*\*", HighlightKind::DocComment, "doc_block_comment"),
     RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
     RuleSpec::simple(r"^\s*#\s*[a-zA-Z_][a-zA-Z0-9_]*", HighlightKind::Macro),
@@ -537,7 +568,7 @@ static CPP_MAIN_RULES: [RuleSpec; 23] = [
 
 static CPP_EXTS: [&str; 7] = ["cpp", "cc", "cxx", "hpp", "hh", "hxx", "ipp"];
 static CPP_ALIASES: [&str; 4] = ["cpp", "c++", "cxx", "cc"];
-static CPP_CTXS: [ContextSpec; 5] = [
+static CPP_CTXS: [ContextSpec; 6] = [
     ContextSpec {
         name: "main",
         default_scope: HighlightKind::Plain,
@@ -556,12 +587,17 @@ static CPP_CTXS: [ContextSpec; 5] = [
     ContextSpec {
         name: "string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
     },
     ContextSpec {
         name: "raw_string",
         default_scope: HighlightKind::String,
         rules: &EMPTY_RULES,
+    },
+    ContextSpec {
+        name: "string_goes_on",
+        default_scope: HighlightKind::String,
+        rules: &STRING_GOES_ON_RULES,
     },
 ];
 
@@ -580,10 +616,19 @@ pub(crate) static CPP_SPEC: GrammarSpec = GrammarSpec {
 // 6. Swift
 // ---------------------------------------------------------------------------
 
-static SWIFT_MAIN_RULES: [RuleSpec; 21] = [
+static SWIFT_MAIN_RULES: [RuleSpec; 22] = [
     RuleSpec::simple(r"///.*", HighlightKind::DocComment),
     RuleSpec::simple(r"//.*", HighlightKind::Comment),
     RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
+    RuleSpec {
+        pattern: r##"(#+)""##,
+        scope: Some(HighlightKind::String),
+        captures: &EMPTY_CAPTURES,
+        action: ActionSpec::Push("raw_string"),
+        capture_end: Some("\"\\1"),
+        embed: EmbedSpec::None,
+        symbol: None,
+    },
     RuleSpec::push(r#"""""#, HighlightKind::String, "triple_string"),
     RuleSpec::push(r#"""#, HighlightKind::String, "string"),
     RuleSpec::simple(r"@[a-zA-Z_][a-zA-Z0-9_]*", HighlightKind::Attribute),
@@ -641,7 +686,7 @@ static SWIFT_MAIN_RULES: [RuleSpec; 21] = [
 
 static SWIFT_EXTS: [&str; 1] = ["swift"];
 static SWIFT_ALIASES: [&str; 1] = ["swift"];
-static SWIFT_CTXS: [ContextSpec; 4] = [
+static SWIFT_CTXS: [ContextSpec; 6] = [
     ContextSpec {
         name: "main",
         default_scope: HighlightKind::Plain,
@@ -655,12 +700,22 @@ static SWIFT_CTXS: [ContextSpec; 4] = [
     ContextSpec {
         name: "string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
     },
     ContextSpec {
         name: "triple_string",
         default_scope: HighlightKind::String,
         rules: &TRIPLE_DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "string_goes_on",
+        default_scope: HighlightKind::String,
+        rules: &STRING_GOES_ON_RULES,
+    },
+    ContextSpec {
+        name: "raw_string",
+        default_scope: HighlightKind::String,
+        rules: &EMPTY_RULES,
     },
 ];
 
@@ -679,8 +734,9 @@ pub(crate) static SWIFT_SPEC: GrammarSpec = GrammarSpec {
 // 7. Java
 // ---------------------------------------------------------------------------
 
-static JAVA_MAIN_RULES: [RuleSpec; 23] = [
+static JAVA_MAIN_RULES: [RuleSpec; 24] = [
     RuleSpec::simple(r"//.*", HighlightKind::Comment),
+    RuleSpec::simple(r"/\*\*/", HighlightKind::Comment),
     RuleSpec::push(r"/\*\*", HighlightKind::DocComment, "doc_block_comment"),
     RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
     RuleSpec::push(r#"""""#, HighlightKind::String, "triple_string"),
@@ -742,7 +798,7 @@ static JAVA_MAIN_RULES: [RuleSpec; 23] = [
 
 static JAVA_EXTS: [&str; 1] = ["java"];
 static JAVA_ALIASES: [&str; 1] = ["java"];
-static JAVA_CTXS: [ContextSpec; 5] = [
+static JAVA_CTXS: [ContextSpec; 6] = [
     ContextSpec {
         name: "main",
         default_scope: HighlightKind::Plain,
@@ -761,12 +817,17 @@ static JAVA_CTXS: [ContextSpec; 5] = [
     ContextSpec {
         name: "string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
     },
     ContextSpec {
         name: "triple_string",
         default_scope: HighlightKind::String,
         rules: &TRIPLE_DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "string_goes_on",
+        default_scope: HighlightKind::String,
+        rules: &STRING_GOES_ON_RULES,
     },
 ];
 
@@ -785,13 +846,14 @@ pub(crate) static JAVA_SPEC: GrammarSpec = GrammarSpec {
 // 8. C#
 // ---------------------------------------------------------------------------
 
-static CSHARP_MAIN_RULES: [RuleSpec; 23] = [
+static CSHARP_MAIN_RULES: [RuleSpec; 24] = [
     RuleSpec::simple(r"///.*", HighlightKind::DocComment),
     RuleSpec::simple(r"//.*", HighlightKind::Comment),
     RuleSpec::push(r"/\*", HighlightKind::Comment, "block_comment"),
     RuleSpec::simple(r"^\s*#\s*[a-zA-Z_][a-zA-Z0-9_]*", HighlightKind::Macro),
-    RuleSpec::push(r#"""""#, HighlightKind::String, "triple_string"),
-    RuleSpec::push(r#"[$@]""#, HighlightKind::String, "string"),
+    RuleSpec::push(r#"\$*""""#, HighlightKind::String, "triple_string"),
+    RuleSpec::push(r#"\$?@\$?""#, HighlightKind::String, "verbatim_string"),
+    RuleSpec::push(r#"\$""#, HighlightKind::String, "string"),
     RuleSpec::push(r#"""#, HighlightKind::String, "string"),
     RuleSpec::simple(r"'(?:\\.|[^'\\])'", HighlightKind::String),
     RuleSpec::symbol_rule(
@@ -846,9 +908,15 @@ static CSHARP_MAIN_RULES: [RuleSpec; 23] = [
     RuleSpec::simple(r"[,;:.?]", HighlightKind::Punctuation),
 ];
 
+// (In @"" a \ is itself and "" a quote.)
+static CSHARP_VERBATIM_RULES: [RuleSpec; 2] = [
+    RuleSpec::simple(r#""""#, HighlightKind::Escape),
+    RuleSpec::pop(r#"""#, HighlightKind::String),
+];
+
 static CSHARP_EXTS: [&str; 1] = ["cs"];
 static CSHARP_ALIASES: [&str; 3] = ["csharp", "c#", "cs"];
-static CSHARP_CTXS: [ContextSpec; 4] = [
+static CSHARP_CTXS: [ContextSpec; 6] = [
     ContextSpec {
         name: "main",
         default_scope: HighlightKind::Plain,
@@ -862,12 +930,22 @@ static CSHARP_CTXS: [ContextSpec; 4] = [
     ContextSpec {
         name: "string",
         default_scope: HighlightKind::String,
-        rules: &DQ_STRING_RULES,
+        rules: &DQ_LINE_STRING_RULES,
     },
     ContextSpec {
         name: "triple_string",
         default_scope: HighlightKind::String,
         rules: &TRIPLE_DQ_STRING_RULES,
+    },
+    ContextSpec {
+        name: "string_goes_on",
+        default_scope: HighlightKind::String,
+        rules: &STRING_GOES_ON_RULES,
+    },
+    ContextSpec {
+        name: "verbatim_string",
+        default_scope: HighlightKind::String,
+        rules: &CSHARP_VERBATIM_RULES,
     },
 ];
 

@@ -776,3 +776,118 @@ fn custom_line_source_supports_chunked_buffers_and_line_endings() {
     assert_eq!(huge_doc.kind_at(0, 0), HighlightKind::Keyword);
     assert_eq!(huge_src.chunks_emitted.get(), 2);
 }
+
+// The kinds that the pieces of `text` have, and whether the last line ends at
+// the root.
+fn kinds(id: &str, text: &str, pieces: &[&str]) -> (Vec<HighlightKind>, bool) {
+    let set = SyntaxSet::builtin();
+    let hl = set.highlighter(set.find_by_name(id).unwrap());
+    let lines: Vec<&str> = text.split('\n').collect();
+    let doc = hl.highlight_document(&lines);
+    let kinds = pieces
+        .iter()
+        .map(|p| {
+            let at = text.find(*p).unwrap();
+            let line = text[..at].matches('\n').count();
+            let start = text[..at].rfind('\n').map_or(0, |k| k + 1);
+            doc.kind_at(line, at - start)
+        })
+        .collect();
+    (kinds, doc.line_state(lines.len() - 1).unwrap().is_root())
+}
+
+#[test]
+fn ordinary_code_leaves_no_context_open() {
+    use HighlightKind::{Bracket, Comment, Keyword, Number, Plain, Property, String as Str, Tag};
+    // (Each text ends at the root, and the pieces have these kinds.)
+    let cases: Vec<(&str, &str, Vec<&str>, Vec<HighlightKind>)> = vec![
+        ("c", "/**/ int x = 1;", vec!["/**/", "1"], vec![Comment, Number]),
+        ("cpp", "/**/ int x = 1'000;", vec!["1"], vec![Number]),
+        ("java", "/**/ int x = 1;", vec!["1"], vec![Number]),
+        ("javascript", "/**/ let x;", vec!["let"], vec![Keyword]),
+        ("typescript", "/**/ let x;", vec!["let"], vec![Keyword]),
+        ("php", "/**/ $x = 1;", vec!["1"], vec![Number]),
+        ("yaml", "title: Don't panic # x\nb: 1", vec!["# x", "1"], vec![Comment, Number]),
+        ("yaml", "- say \"hi\" it's\n- 'a'", vec!["it's", "'a'"], vec![Plain, Str]),
+        ("yaml", "a: [it's, 'b']", vec!["it's", "'b'"], vec![Plain, Str]),
+        ("yaml", "a: \"x\n  y\"\nb: 1", vec!["y", "b", "1"], vec![Str, Property, Number]),
+        ("javascript", "s.replace(/\"/g, 1);", vec!["/", "1"], vec![Str, Number]),
+        ("javascript", "s.split(/[/']/); 1", vec!["']", "1"], vec![Str, Number]),
+        ("typescript", "const r = /[/\"]/; 1", vec!["\"]", "1"], vec![Str, Number]),
+        ("javascript", "x = a / 1 / 'b'", vec!["1", "'b'"], vec![Number, Str]),
+        ("ruby", "/\"/ =~ s; 1", vec!["\"", "1"], vec![Str, Number]),
+        ("ruby", "x = y ? 1 : ?\"", vec!["1", "?\""], vec![Number, Str]),
+        ("ruby", "a = <<~EOS\n  don't\nEOS\n1", vec!["don", "1"], vec![Str, Number]),
+        ("bash", "echo $((1<<n)) 2", vec!["$((", "2"], vec![Bracket, Number]),
+        ("bash", "x=$(( (a << b) + 1 )) 2", vec!["2"], vec![Number]),
+        ("bash", "echo it\\'s 2", vec!["2"], vec![Number]),
+        ("bash", "cat <<EOF\ndon't EOFX\nEOF\n2", vec!["EOFX", "2"], vec![Str, Number]),
+        ("php", "<p>Don't</p>\n<?php echo 1;", vec!["<p", "1"], vec![Tag, Number]),
+        ("php", "<?php ?>\ndon't\n<?php echo 1;", vec!["1"], vec![Number]),
+        ("csharp", "var s = @\"C:\\\"; 1", vec!["C", "1"], vec![Str, Number]),
+        ("swift", "let s = #\"a\"b\"# + 1", vec!["b", "1"], vec![Str, Number]),
+        ("toml", "a = \"\"\"x\"\"\"\" # c", vec!["# c"], vec![Comment]),
+        ("rust", "#[a(b = \"]\")] fn f() { 1 }", vec!["fn", "1"], vec![Keyword, Number]),
+    ];
+    for (id, text, pieces, want) in cases {
+        assert_eq!(kinds(id, text, pieces.as_slice()), (want, true), "{} {}", id, text);
+    }
+}
+
+#[test]
+fn strings_of_one_line_end_with_it() {
+    use HighlightKind::{Keyword, String as Str};
+    // An apostrophe in JSX text, and a quote at the very end.
+    for text in ["<a>it's</a>\nlet z = 1;", "x = \"\nlet z = 1;"] {
+        assert_eq!(kinds("javascript", text, &["let"]), (vec![Keyword], true));
+    }
+    // A backslash lets the string go on.
+    let text = "x = 'a\\\nb';\nlet z = 1;";
+    assert_eq!(
+        kinds("javascript", text, &["b'", "let"]),
+        (vec![Str, Keyword], true)
+    );
+    // Rust's strings go on by themselves.
+    let text = "let a = \"x\ny\"; fn";
+    assert_eq!(kinds("rust", text, &["y", "fn"]), (vec![Str, Keyword], true));
+}
+
+#[test]
+fn a_long_line_is_highlighted_in_linear_time() {
+    let set = SyntaxSet::builtin();
+    for (id, unit) in [
+        ("python", "x = f\"{a}\" + \"b\"; "),
+        ("javascript", "\"$a\" "),
+        ("fero", "f\"{a}\" "),
+        ("yaml", "\"\\n\" "),
+    ] {
+        let hl = set.highlighter(set.find_by_name(id).unwrap());
+        let line = unit.repeat(16000 / unit.len());
+        let start = std::time::Instant::now();
+        hl.highlight_line(&LineState::root(), line.as_str());
+        // (Some ms; it was seconds.)
+        assert!(start.elapsed().as_millis() < 1000, "{}", id);
+    }
+}
+
+#[test]
+fn brackets_around_skips_the_unmatched() {
+    let set = SyntaxSet::builtin();
+    let hl = set.highlighter(set.find_by_name("json").unwrap());
+    let around = |text: &str, line: usize, col: usize| {
+        let lines: Vec<&str> = text.split('\n').collect();
+        hl.highlight_document(&lines)
+            .brackets_around(&lines, line, col)
+    };
+    assert_eq!(around("[ { 1 ]", 0, 4), Some(((0, 0), (0, 6))));
+    assert_eq!(around("[ { ] 1 }", 0, 6), Some(((0, 2), (0, 8))));
+    assert_eq!(around("[ { [ 1 { } ] ] }", 0, 6), Some(((0, 4), (0, 12))));
+    assert_eq!(around("[ [ ] 1\n ] ]", 0, 6), Some(((0, 0), (1, 1))));
+    assert_eq!(around("{ { 1 [ ]", 0, 4), None);
+
+    let lines: Vec<&str> = vec!["{"; 20000];
+    let doc = hl.highlight_document(&lines);
+    let start = std::time::Instant::now();
+    assert_eq!(doc.brackets_around(&lines, 19999, 1), None);
+    assert!(start.elapsed().as_millis() < 1000);
+}
